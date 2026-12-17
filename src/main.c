@@ -102,12 +102,14 @@ static color C_SKY_TOP, C_FOG, C_GRASS, C_ROAD_A, C_ROAD_B, C_UNDER, C_WALL_A, C
 #define KERB_Z 0.8f       // and damped, so it settles rather than rocking
 #define KERB_BUMP 0.08f   // the kerb's bumps, of its height
 #define KERB_PITCH 1.5f   // the body's pitch over the bumps, against the wheels' own (more than life, to be seen)
+#define DROOP 0.06f       // the most the body is drawn rising off its springs
 #define HEAVE_VIS 1.5f    // body drop per unit of spring compression (drawn a little larger than life)
 #define SUSP_PIVOT 0.3f   // height the body pitches and rolls about
 enum { G_NONE, G_CP, G_FINISH };
 // deg 0: a straight `size` long; else an arc of radius `size`, + turns left. gate: at its start. rise: height
 // gained over the piece, smoothed (SMOOTH).
-typedef struct { float size, deg, hw; uint8_t gate; float rise; } Piece;
+typedef struct { float size, deg, hw; uint8_t gate; float rise, wide; } Piece;
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"  // the pieces leave wide out: 0  // wide: the inside wall moved out this far, the room kerbed
 #define SMOOTH 7
 // Easy to get round, hard to be quick: the road is wide everywhere (15+ half width, a car is 2.4 across)
 // and the slow corners are open, so a lap is never in doubt; the time is in the lines through the fast
@@ -163,7 +165,7 @@ static const Piece FLOW[] = {
     {70, -90, 16, 0, 0},          // square right
     {70, 0, 15, 0, 6},            // up a short rise...
     {40, 0, 15, 0, -6},           // ...over the crest and down
-    {34, 150, 21, 0, 0},          // wide drift hairpin left at the bottom
+    {34, 150, 21, 0, 0, 6},       // wide drift hairpin left at the bottom, a wide kerb on its inside
     {60, -30, 13, G_CP, 0},       // CP1, the road narrows
     {30, -100, 15, 0, 0},         // tight right...
     {30, 100, 15, 0, 0},          // ...flicked left
@@ -195,6 +197,7 @@ static int n_pts, gate_idx[N_CPS + 1];  // checkpoints, then the finish
 static float px[MAX_PTS], pz[MAX_PTS], nx[MAX_PTS], nz[MAX_PTS], hw[MAX_PTS];  // n = unit normal to the left
 static float ry[MAX_PTS];  // road height
 static bool bridge[MAX_PTS];  // this point's road passes over another stretch: a deck, not a bank down to the ground
+static float kerb_x[MAX_PTS];  // the kerb's extra width there (a piece's wide)
 static uint8_t kerb_t[MAX_PTS];  // raised kerb on the stretch ending at each point: 1 left, 2 right; 4, 8: the
                                  // rest of that kerbed bend's inside, edged in plain white so the kerb stands alone; 16: a bend
                                  // too gentle for a kerb, edged in white like a straight
@@ -253,6 +256,10 @@ static void build_track(void) {
       z += cosf(hm) * len / steps;
       w = w0 + (pc->hw - w0) * k / steps;
       px[n_pts] = x, pz[n_pts] = z, hw[n_pts] = w;
+      // wide: the centre moves in by half and the road widens by half, so only the inside edge moves; eased in
+      // and out. After x, z: the pieces after it are where they were.
+      float e = pc->wide * fminf(1, 2.5f * sinf(3.1415927f * (k - 0.5f) / steps)), sg = pc->deg > 0 ? 1 : -1;
+      px[n_pts] -= cosf(hm) * e / 2 * sg, pz[n_pts] += sinf(hm) * e / 2 * sg, hw[n_pts] += e / 2, kerb_x[n_pts] = e;
       ry[n_pts] = ry[n_pts - 1] + pc->rise / steps;
       float u = (k - 0.5f) / steps;  // the middle of the bend, or on into a kerbed bend the same way next to it
       bool mid = fabsf(u - 0.5f) <= t->kerb / 2 || kerbed_join(t, p, p + (u > 0.5f ? 1 : -1));
@@ -293,6 +300,8 @@ typedef struct {
   bool hand;           // handbrake held
   float delta;         // front wheel angle, for drawing
   float tc_room;       // traction control: the drive force the rear tyres can take on top of their cornering
+  float spin;          // wheelspin: drive asked for past what the rear tyres can take, as a share of their grip
+  bool slip[4];        // each tyre (front left, front right, rear left, rear right) past its grip: it leaves marks
   float drift_mix;     // 0..1: the drift's effects fade in and out over 0.2 s
   float drift_target;  // the drift angle being steered to, eased towards the target for this speed
   float y, gx, gz;       // height of the road under the car, and its slope (height gained per unit x, z)
@@ -322,8 +331,9 @@ static int slide_frames, drift_frames;
 #define MAX_SKIDS 160
 static float skid[MAX_SKIDS][6];  // x0, z0, x1, z1, y0, y1
 static int n_skids, skid_next;
-static bool skid_on;
-static float skid_last[2][3];  // last mark point of each rear wheel
+static bool skid_on[4];
+static float skid_last[4][3];  // last mark point of each wheel
+static bool tc_on = true;      // traction control (the menu turns it off)
 
 // ---- Ghost: every run is recorded 10 times a second; the best finished run replays as a see-through car.
 // Packed in 16-bit numbers: x, z to 1/8 unit, height to 1/256, heading to 1/10000 rad. Kept until the app quits.
@@ -505,7 +515,7 @@ static void reset_race(void) {
   rec_n = 0;
   race_clock = 0;
   n_skids = skid_next = 0;
-  skid_on = false;
+  memset(skid_on, 0, sizeof skid_on);
   float best = car.best_time;
   memset(&car, 0, sizeof car);
   car.best_time = best;
@@ -569,7 +579,7 @@ enum { K_UP = 1, K_DOWN = 2, K_LEFT = 4, K_RIGHT = 8, K_HAND = 16 };
 // up to a grip limit set by the load on that axle. Mass is 1, so forces are accelerations (units/s^2).
 typedef struct { const char *name; float v, lo, hi; } Tune;
 enum { T_TOP, T_ENGINE, T_BRAKE, T_COAST, T_GRIP, T_FRONT, T_REAR, T_STIFF, T_SLIDE, T_COMBINED, T_WT, T_INERTIA,
-       T_STEER, T_STEER_IN, T_STEER_OUT, T_STEER_FALL, T_ASSIST, T_DRIFT_MAX, T_HOLD, T_DAMP, T_DRIFT_REAR, T_HAND_GRIP, T_HAND_BRAKE, T_SLIDE_LOSS, T_DRIFT_SPEED, T_TURN_FAST, T_CAM, T_DRIFT_GRIP, T_TURN_LOSS, T_COUNT };
+       T_STEER, T_STEER_IN, T_STEER_OUT, T_STEER_FALL, T_ASSIST, T_DRIFT_MAX, T_HOLD, T_DAMP, T_DRIFT_REAR, T_HAND_GRIP, T_HAND_BRAKE, T_SLIDE_LOSS, T_DRIFT_SPEED, T_TURN_FAST, T_CAM, T_DRIFT_GRIP, T_TURN_LOSS, T_DOWNFORCE, T_LAT_WT, T_LAT_FRONT, T_SPIN, T_COUNT };
 Tune apex_tune[T_COUNT] = {
     [T_TOP] = {"Top speed", 98.643f, 30, 110},
     [T_ENGINE] = {"Engine power", 33.421f, 10, 70},
@@ -600,6 +610,10 @@ Tune apex_tune[T_COUNT] = {
     [T_TURN_FAST] = {"Steering grip at top speed", 0.3f, 0.1f, 1},
     [T_CAM] = {"Camera follow speed", 7.333f, 1, 20},
     [T_DRIFT_GRIP] = {"Grip in a drift (both ends)", 1.25f, 0.6f, 1.6f},  // 1.25: a drift corners about as hard as gripping
+    [T_DOWNFORCE] = {"Downforce at top speed (share of weight)", 0.8f, 0, 2},
+    [T_LAT_WT] = {"Weight shift side to side", 0.12f, 0, 0.3f},
+    [T_LAT_FRONT] = {"Side shift taken by the front", 0.55f, 0.3f, 0.7f},  // more: the front gives up first (understeer)
+    [T_SPIN] = {"Wheelspin traction control allows", 0.06f, 0, 1},       // share of the rear grip; 1: hardly any control
 };
 const int apex_tune_count = T_COUNT;
 #define TUNE(k) apex_tune[k].v
@@ -608,6 +622,12 @@ const int apex_tune_count = T_COUNT;
 #define PHYS_DT (1.0f / 120)
 #define LOCK 0.9f        // the front wheels' physical steering lock, rad
 #define V_MIN 3.0f       // below this the slip angles use V_MIN: they are meaningless at standstill
+#define LAUNCH 0.6f      // extra pull at standstill, fading to none at top speed: strong off the line, same top speed; not in a drift, which it would push wide
+#define DF_REF 45.0f     // "Tyre grip" is the grip at this speed: downforce makes it less when slower, more when faster
+// Downforce: the wings press the car down by this share of its weight at speed v (none when stopped)
+static float downforce(float v) { return TUNE(T_DOWNFORCE) * (v / TUNE(T_TOP)) * (v / TUNE(T_TOP)); }
+// Grip on a level road at speed v, as the tyres' load-sensitive grip sees it: for the autopilot's corner speeds
+__attribute__((unused)) static float grip_at(float v) { return TUNE(T_GRIP) * powf((1 + downforce(v)) / (1 + downforce(DF_REF)), LOAD_SENS); }
 
 // Tyre force from slip angle: linear up to the peak, then easing down to the sliding grip.
 // Tyre force: a Magic Formula curve, sin(C atan(B x)). It rises steeply, rounds over at the peak (x = 1, at slip
@@ -645,20 +665,21 @@ static void physics(int keys, float h) {
   // the springs and dampers spread any change out, so grip fades in and out instead of snapping.
   float want = 1 + car.vert;
   if (want < 1) want = LOAD_MIN + (1 - LOAD_MIN) * expf((want - 1) / (1 - LOAD_MIN));
+  want += downforce(fabsf(vf));  // the wings: pressed into the springs, so the body squats at speed
   want = fminf(want, 2.5f);
   spring(&car.heave, &car.heave_v, GRAVITY * (want - 1) / (HEAVE_W * HEAVE_W), HEAVE_W, SUSP_Z, h);
   car.load = fmaxf(0.8f * LOAD_MIN, 1 + (HEAVE_W * HEAVE_W * car.heave + 2 * SUSP_Z * HEAVE_W * car.heave_v) / GRAVITY);
-  float grip_l = TUNE(T_GRIP) * powf(car.load, LOAD_SENS);
+  float grip_l = TUNE(T_GRIP) * powf(car.load / (1 + downforce(DF_REF)), LOAD_SENS);
   float foot = fminf(TUNE(T_BRAKE), grip_l);  // the tyres can't brake harder than they grip: light, they brake less
 
   // Longitudinal: engine (rear wheels), brakes, drag
   float drive = 0, brake = 0, top = TUNE(T_TOP);
   if (keys & K_UP) {
     if (vf < -0.5f) brake = foot;
-    else drive = TUNE(T_ENGINE) * fmaxf(0, 1 - (vf / top) * (vf / top));
-    // traction control, as on a modern car: power is cut to what the rear tyres have spare from cornering,
-    // so the throttle can't spin the car. Off in a drift or on the handbrake, so the power can hold a slide.
-    if (car.drift_mix < 0.5f && !(keys & K_HAND) && fabsf(vf) > V_MIN) drive = fminf(drive, car.tc_room);
+    else drive = TUNE(T_ENGINE) * fmaxf(0, 1 - (vf / top) * (vf / top)) * (1 + LAUNCH * (1 - car.drift_mix) * fmaxf(0, 1 - vf / top));
+    // traction control, as on a modern car: power is cut to what the rear tyres have spare from cornering, and
+    // a little more, so the wheels can spin a touch. Off in a drift or on the handbrake: the power holds a slide.
+    if (tc_on && car.drift_mix < 0.5f && !(keys & K_HAND)) drive = fminf(drive, car.tc_room);
   } else if (keys & K_DOWN) {
     if (vf > 0.5f) brake = foot;
     else if (vf > -REVERSE_SPEED) drive = -12;
@@ -666,7 +687,7 @@ static void physics(int keys, float h) {
   float drag = TUNE(T_COAST) * (0.3f + 0.7f * (vf / top) * (vf / top));
   if ((keys & K_HAND) && fabsf(vf) > 0.5f) brake += TUNE(T_HAND_BRAKE);  // locked rear wheels
   car.pedal = brake > 0 ? -1 : drive != 0 ? 1 : 0;
-  float ax = drive - (vf > 0 ? 1 : -1) * (brake + (fabsf(vf) > 0.1f ? drag : 0));
+  float ax_drag = -(vf > 0 ? 1 : -1) * (brake + (fabsf(vf) > 0.1f ? drag : 0)), ax = drive + ax_drag;
 
   // Weight moves to the rear under power and to the front under braking: the body pitches on its springs towards
   // the share the tyres' force asks for. (A slope adds none of its own: gravity acts at the centre of mass.)
@@ -674,6 +695,16 @@ static void physics(int keys, float h) {
   spring(&car.pitch, &car.pitch_v, pitch_want, PITCH_W, SUSP_Z, h);
   float grip = grip_l * (car.on_kerb ? KERB_GRIP : 1), front = fmaxf(0.25f, fminf(0.75f, 0.5f + car.pitch));
   float ff_max = grip * front * TUNE(T_FRONT), fr_max = grip * (1 - front) * TUNE(T_REAR);
+  // Cornering moves load onto the outside wheels (the body's lean says how hard it is cornering), which costs the axle that takes more of the shift gives up first
+  // each axle some grip; the axle that takes more of the shift gives up first. tg[]: each tyre's share of its
+  // axle's grip, so a light inside wheel breaks away first. The outside is the side the body leans to.
+  float shift = TUNE(T_LAT_WT) * fabsf(car.roll) / ROLL_GAIN * TUNE(T_GRIP) / GRAVITY, tg[4];
+  for (int i = 0; i < 4; i++) {
+    float d = fminf(0.45f, 2 * (i < 2 ? TUNE(T_LAT_FRONT) : 1 - TUNE(T_LAT_FRONT)) * shift);
+    tg[i] = powf(0.5f + ((i & 1) == (car.roll > 0)) * 2 * d - d, LOAD_SENS) / (2 * powf(0.5f, LOAD_SENS));
+  }
+  ff_max *= tg[0] + tg[1], fr_max *= tg[2] + tg[3];
+  for (int i = 0; i < 4; i++) tg[i] /= i < 2 ? tg[0] + tg[1] : tg[2] + tg[3];
   // Friction circle: driving and braking use up some of each tyre's sideways grip
   // Brake-tap drift: a short dab of brake (released within 0.35 s) while steering at speed loosens the rear
   // and keeps it loose while the steering is held. Letting go of the steering, or slowing right down, ends it.
@@ -704,9 +735,15 @@ static void physics(int keys, float h) {
   float drift_grip = 1 + (TUNE(T_DRIFT_GRIP) - 1) * car.drift_mix;  // more grip in a drift: a tighter line
   ff_max *= drift_grip, fr_max *= drift_grip;
   if (keys & K_HAND) fr_max *= TUNE(T_HAND_GRIP);
-  float use = TUNE(T_COMBINED), bf = brake * front * use, br = (brake * (1 - front) + fabsf(drive)) * use;
-  ff_max = sqrtf(fmaxf(0.04f * ff_max * ff_max, ff_max * ff_max - bf * bf));
-  fr_max = sqrtf(fmaxf(0.04f * fr_max * fr_max, fr_max * fr_max - br * br));
+  float use = TUNE(T_COMBINED), bf = brake * front * use, br = brake * (1 - front) * use;  // drive: see wheelspin
+  // Friction circle per tyre: the brakes take half an axle's braking from each wheel, so a light one locks first
+  bool lock[4];
+  for (int i = 0; i < 4; i++) {
+    float g = tg[i] * (i < 2 ? ff_max : fr_max), b = (i < 2 ? bf : br) / 2;
+    lock[i] = b > 0.98f * g;
+    tg[i] = sqrtf(fmaxf(0.04f * g * g, g * g - b * b));
+  }
+  ff_max = tg[0] + tg[1], fr_max = tg[2] + tg[3];
 
   // Steering: the wheels never point further than just past the peak slip from where the front is travelling,
   // so holding a key gives the most cornering the tyres have, never a washed-out plough.
@@ -732,8 +769,30 @@ static void physics(int keys, float h) {
   float par = vf * cd + fl * sd, perp = fl * cd - vf * sd;
   float a_f = atan2f(perp, fmaxf(fabsf(par), V_MIN)), a_r = atan2f(vl - w * AXLE, vmag);
   float Ff = tyre(a_f, ff_max), Fr = tyre(a_r, fr_max);
-  float rear_peak = grip * (1 - front) * TUNE(T_REAR);
-  car.tc_room = sqrtf(fmaxf(0, rear_peak * rear_peak - Fr * Fr));
+  // Wheelspin: the rear tyres share their grip between cornering and drive. Drive past what's spare spins the
+  // wheels: the tyres slide, so they grip less, and what grip they have goes mostly to pushing, not cornering.
+  // The differential gives each rear wheel half the drive, so the lighter inside wheel spins up first.
+  float push = fabsf(drive) * use, fx = 0, fy = 0, spin[2], room = 1e9f;
+  for (int i = 0; i < 2; i++) {
+    float g = tg[2 + i], y = Fr * g / fmaxf(fr_max, 1e-3f), spare = sqrtf(fmaxf(0, g * g - y * y)), x = push / 2;
+    room = fminf(room, spare + TUNE(T_SPIN) * g);  // traction control watches the wheel nearer spinning
+    spin[i] = fmaxf(0, x - spare) / fmaxf(g, 0.5f);
+    if (spin[i] > 0) {
+      float total = g * (1 - (1 - TUNE(T_SLIDE)) * fminf(1, spin[i] / 0.3f)), m = hypotf(x, y);
+      x *= total / m, y *= total / m;
+    }
+    fx += x, fy += y;
+  }
+  car.tc_room = 2 * room / use;
+  car.spin = fmaxf(spin[0], spin[1]);
+  fx = (drive < 0 ? -fx : fx) / use, Fr = fy;
+  // A drift is its own held slide (the assist steers it to its angle), with the power pushing it along in full
+  // and the drive only narrowing the rear's grip: it keeps that, fading to wheelspin as the drift fades
+  if (car.drift_mix > 0) {
+    float slide = tyre(a_r, sqrtf(fmaxf(0.04f * fr_max * fr_max, fr_max * fr_max - push * push)));
+    fx += (drive - fx) * car.drift_mix, Fr += (slide - Fr) * car.drift_mix;
+    car.spin *= 1 - car.drift_mix;
+  }
   // the body leans out of the corner; and it follows the wheels over kerbs, lifted, rolled and pitched by them
   float roll_want = ROLL_GAIN * (Ff * cd + Fr) / TUNE(T_GRIP);
   spring(&car.roll, &car.roll_v, roll_want, ROLL_W, SUSP_Z, h);
@@ -742,10 +801,14 @@ static void physics(int keys, float h) {
   spring(&car.kroll, &car.kroll_v, atanf((k[1] + k[3] - k[0] - k[2]) / (4 * WX)), KERB_FOLLOW, KERB_Z, h);
   spring(&car.kpitch, &car.kpitch_v, KERB_PITCH * atanf((k[0] + k[1] - k[2] - k[3]) / (2 * (WF - WR))), KERB_FOLLOW, KERB_Z, h);
   float peak = 1 / TUNE(T_STIFF);
-  car.sliding = fabsf(vf) > 5 && (car.drift || (keys & K_HAND) ||fabsf(a_r) > 1.3f * peak || fabsf(a_f) > 2.0f * peak);
+  car.sliding = fabsf(vf) > 5 && (car.drift || (keys & K_HAND) || car.spin > 0.1f || fabsf(a_r) > 1.3f * peak || fabsf(a_f) > 2.0f * peak);
+  // which tyres are past their grip: they leave marks
+  bool rear_out = car.drift || (keys & K_HAND) || fabsf(a_r) > 1.3f * peak;
+  for (int i = 0; i < 4; i++)
+    car.slip[i] = fabsf(vf) > 5 && (lock[i] || (i < 2 ? fabsf(a_f) > 2.0f * peak : rear_out || spin[i - 2] * (1 - car.drift_mix) > 0.1f));
 
   // Integrate in the car's (rotating) frame
-  float nvf = vf + (ax - Ff * sd + w * vl) * h;
+  float nvf = vf + (fx + ax_drag - Ff * sd + w * vl) * h;
   if (brake > 0 && nvf * vf < 0) nvf = 0;  // brakes stop the car; they don't reverse it
   vl += (Ff * cd + Fr - w * vf) * h;
   vf = nvf;
@@ -810,14 +873,15 @@ static void step(int keys, float dt) {
   car.cam_yaw = wrap_angle(car.cam_yaw);
   car.cam_y += (car.y - car.cam_y) * fminf(1, 10 * dt);
 
-  // Lay tyre marks from the rear wheels while they slide: firm straight braking leaves none
-  bool marking = car.sliding && fabsf(vf) > 3;
+  // Lay tyre marks from each tyre past its grip: firm straight braking leaves none
   float s = sinf(car.heading), co = cosf(car.heading);
-  for (int w = 0; w < 2; w++) {
-    float lx = w ? WX : -WX, lz = WR;
+  for (int w = 0; w < 4; w++) {
+    bool marking = car.slip[w] && fabsf(vf) > 3;
+    float lx = w & 1 ? WX : -WX, lz = w < 2 ? WF : WR;
     float wx = car.x + lx * co + lz * s, wz = car.z - lx * s + lz * co;
     float wy = car.y + car.gx * (wx - car.x) + car.gz * (wz - car.z);
-    if (!marking || !skid_on) {
+    if (!marking || !skid_on[w]) {
+      skid_on[w] = marking;
       skid_last[w][0] = wx;
       skid_last[w][1] = wz;
       skid_last[w][2] = wy;
@@ -833,7 +897,6 @@ static void step(int keys, float dt) {
     skid_last[w][1] = wz;
     skid_last[w][2] = wy;
   }
-  skid_on = marking;
 
   car.near_idx = nearest_point(car.x, car.z, car.near_idx);
 
@@ -901,7 +964,7 @@ static void step(int keys, float dt) {
     float dx = lx * hc + lz * hs, dz = -lx * hs + lz * hc;
     float off = side + dx * wnx + dz * wnz, at = s_at + dx * wnz - dz * wnx;  // across the road (+ left), and along
     int ws = at > s_len ? (seg + 1 < n_pts ? seg + 1 : seg) : at < 0 && seg > 1 ? seg - 1 : seg;  // the wheel's own stretch
-    float up = fminf(1, fmaxf(0, (fabsf(off) - (edge - KERB_W)) / (0.6f * KERB_W)));
+    float up = fminf(1, fmaxf(0, (fabsf(off) - (edge - KERB_W - kerb_x[ws])) / (0.6f * KERB_W)));
     car.kerb[w] = kerb_t[ws] & (off > 0 ? 1 : 2) ? up * KERB_H : 0;
     car.on_kerb |= car.kerb[w] > 0;
   }
@@ -1203,21 +1266,24 @@ static const Part CAR_PARTS[] = {
     {BLOCK, PAINT, 0, BY_ITSELF, {-0.95f, 0.95f, 1.19f, 1.26f, -2.68f, -2.45f}},               // its flap
     {BLOCK, CARBON, 1, BY_ITSELF, {0.95f, 1.01f, 0.55f, 1.32f, -2.9f, -2.25f}},                // its endplates
     {BLOCK, CARBON, 1, STEERS, {0.73f, 0.83f, 0.28f, 0.82f, 1.92f, 2.08f}},                     // front uprights
-    {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.5f, 1.65f, 0.74f, 0.76f, 2.0f, 0.06f}},               // front upper V
-    {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.5f, 2.35f, 0.74f, 0.76f, 2.0f, 0.06f}},
-    {ARM, CARBON, 1, BY_ITSELF, {0.24f, 0.3f, 1.6f, 0.74f, 0.32f, 2.0f, 0.06f}},               // front lower V
-    {ARM, CARBON, 1, BY_ITSELF, {0.24f, 0.3f, 2.4f, 0.74f, 0.32f, 2.0f, 0.06f}},
+    {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.5f, 1.65f, 0.78f, 0.54f, 2.0f, 0.06f}},               // front upper V: all arms meet at the hub's centre
+    {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.5f, 2.35f, 0.78f, 0.54f, 2.0f, 0.06f}},
+    {ARM, CARBON, 1, BY_ITSELF, {0.24f, 0.3f, 1.6f, 0.78f, 0.54f, 2.0f, 0.06f}},               // front lower V
+    {ARM, CARBON, 1, BY_ITSELF, {0.24f, 0.3f, 2.4f, 0.78f, 0.54f, 2.0f, 0.06f}},
     {BLOCK, CARBON, 1, HUB, {0.7f, 0.8f, 0.28f, 0.82f, -1.78f, -1.62f}},                      // rear uprights
-    {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.52f, -1.4f, 0.71f, 0.76f, -1.7f, 0.06f}},             // rear upper V
-    {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.52f, -2.0f, 0.71f, 0.76f, -1.7f, 0.06f}},
-    {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.3f, -1.35f, 0.71f, 0.32f, -1.7f, 0.06f}},             // rear lower V
-    {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.3f, -2.05f, 0.71f, 0.32f, -1.7f, 0.06f}},
+    {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.52f, -1.4f, 0.75f, 0.54f, -1.7f, 0.06f}},             // rear upper V
+    {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.52f, -2.0f, 0.75f, 0.54f, -1.7f, 0.06f}},
+    {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.3f, -1.35f, 0.75f, 0.54f, -1.7f, 0.06f}},             // rear lower V
+    {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.3f, -2.05f, 0.75f, 0.54f, -1.7f, 0.06f}},
 };
 
 static void emit_car(void) {
   float pitch = car.kpitch - car.pitch * PITCH_VIS, roll = car.roll + car.kroll;  // load moved forward dips the nose
   pose_sp = sinf(pitch), pose_cp = cosf(pitch), pose_sr = sinf(roll), pose_cr = cosf(roll);
-  pose_dy = car.ride - car.heave * HEAVE_VIS;
+  // droop stops: the body rises (over a crest, or bouncing back) at most DROOP, easing into it; it still drops
+  // its full way on compression
+  float rise = -car.heave * HEAVE_VIS;
+  pose_dy = car.ride + (rise > 0 ? DROOP * tanhf(rise / DROOP) : rise);
   emit_wheel(-WX, WF, WR_F, WW_F, car.delta);
   emit_wheel(WX, WF, WR_F, WW_F, car.delta);
   emit_wheel(-WX, WR, WR_R, WW_R, 0);
@@ -1398,14 +1464,14 @@ static void build_scene(void) {
       color ec = painted || kerb_t[j] & (sd > 0 ? 1 : 2) ? (band ? C_FINISH : C_LINE_W) : C_LINE_W;
       float ki = painted ? 1.2f : 0.35f;
       if (d < 120 && kerb_t[j] & (sd > 0 ? 1 : 2)) {  // raised (near only): a ramp up from the road, then a flat top
-        float ii = (hw[i] - KERB_W) * sd, ij = (hw[j] - KERB_W) * sd, ti = (hw[i] - KERB_W * 0.4f) * sd, tj = (hw[j] - KERB_W * 0.4f) * sd;
+        float ii = (hw[i] - KERB_W - kerb_x[i]) * sd, ij = (hw[j] - KERB_W - kerb_x[j]) * sd, ti = (hw[i] - KERB_W * 0.4f - kerb_x[i]) * sd, tj = (hw[j] - KERB_W * 0.4f - kerb_x[j]) * sd;
         v3 ramp[4] = {road_pt(i, ii, 0), road_pt(j, ij, 0), road_pt(j, tj, KERB_H), road_pt(i, ti, KERB_H)};
         v3 top[4] = {road_pt(i, ti, KERB_H), road_pt(j, tj, KERB_H), road_pt(j, hw[j] * sd, KERB_H), road_pt(i, hw[i] * sd, KERB_H)};
         emit_face(ramp, 4, ec, 1, road_pt(i, (hw[i] + 1) * sd, -1));
         emit(top, 4, ec, 1);
         continue;
       }
-      float kw = kerb_t[j] & (sd > 0 ? 1 : 2) ? KERB_W : ki;  // far raised kerbs: flat, but as wide
+      float kw = kerb_t[j] & (sd > 0 ? 1 : 2) ? KERB_W + kerb_x[j] : ki;  // far raised kerbs: flat, but as wide
       float ai = (hw[i] - kw) * sd, aj = (hw[j] - kw) * sd;
       v3 e[4] = {road_pt(i, hw[i] * sd, 0), road_pt(j, hw[j] * sd, 0), road_pt(j, aj, 0), road_pt(i, ai, 0)};
       emit(e, 4, ec, 1);
@@ -1552,9 +1618,9 @@ static void draw_result(void) {
   eadk_display_draw_string(line, (eadk_point_t){(UI_W - w) / 2, 60}, true, !had_best || finish_delta < 0 ? C_AHEAD : C_FINISH, 0);
 }
 
-// The HUD's three texts, as last drawn: each is drawn again only when it changes (the best time and the frame
+// The HUD's texts, as last drawn: each is drawn again only when it changes (the best time and the frame
 // rate seldom do). Emptied when something may have drawn over them.
-static char hud_shown[3][40];
+static char hud_shown[5][40];
 static void hud_text(int i, const char* s, eadk_point_t at, bool large, color fg) {
   if (strcmp(hud_shown[i], s) == 0) return;
   strcpy(hud_shown[i], s);
@@ -1562,10 +1628,23 @@ static void hud_text(int i, const char* s, eadk_point_t at, bool large, color fg
 }
 static void draw_hud(void) {
   char a[16], line[40];
-  format_time(a, car.lap_time);
-  if (car.finished) sprintf(line, "FINISH %s ", a);
-  else sprintf(line, "%-15s", a);  // padded: covers the longer FINISH text
-  hud_text(0, line, (eadk_point_t){4, 1}, true, C_HUD_TX);
+  if (car.finished) {
+    if (!hud_shown[0][0]) eadk_display_push_rect_uniform((eadk_rect_t){0, 0, 186, HUD_H}, C_HUD_BG), hud_shown[3][0] = hud_shown[4][0] = 0;
+    format_time(a, car.lap_time);
+    sprintf(line, "FINISH %s ", a);
+    hud_text(0, line, (eadk_point_t){4, 1}, true, C_HUD_TX);
+  } else {  // speed and downforce, each 0-100 of what top speed gives
+    if (hud_shown[0][0]) eadk_display_push_rect_uniform((eadk_rect_t){0, 0, 186, HUD_H}, C_HUD_BG), hud_shown[0][0] = 0;
+    float v = fminf(1, fabsf(car.speed) / TUNE(T_TOP)), m[2] = {v, v * v};
+    for (int i = 0; i < 2; i++) {
+      int x = 4 + i * 92, fill = (int)lrintf(m[i] * 100);
+      sprintf(line, "%s%3d", i ? "DF " : "SPD", fill);
+      hud_text(3 + i, line, (eadk_point_t){x, 4}, false, C_HUD_TX);
+      int bx = x + 52, f = fill * 36 / 100;  // the small font is 7 wide: the text takes 49
+      eadk_display_push_rect_uniform((eadk_rect_t){bx, 6, f, 8}, C_HUD_ACC);
+      eadk_display_push_rect_uniform((eadk_rect_t){bx + f, 6, 36 - f, 8}, rgb(58, 60, 66));
+    }
+  }
   if (car.best_time > 0) {
     format_time(a, car.best_time);
     sprintf(line, "BEST %s", a);
@@ -1591,7 +1670,7 @@ static void select_track(int t) {
 
 #define MENU_X ((UI_W - MENU_W) / 2)
 #define MENU_W 220
-#define MENU_ITEMS (N_TRACKS + 2)  // resume, the tracks, controls
+#define MENU_ITEMS (N_TRACKS + 3)  // resume, the tracks, traction control, controls
 static void draw_menu(int sel, bool controls) {
   int mh = MENU_ITEMS * 30 + 10 > 160 ? MENU_ITEMS * 30 + 10 : 160;
   eadk_display_push_rect_uniform((eadk_rect_t){MENU_X - 2, 38, MENU_W + 4, mh + 4}, C_HUD_ACC);  // a thin frame
@@ -1618,6 +1697,7 @@ static void draw_menu(int sel, bool controls) {
     char line[24], a[16] = "-";
     if (i == 0) strcpy(line, " Resume");
     else if (i == MENU_ITEMS - 1) strcpy(line, " Controls");
+    else if (i == MENU_ITEMS - 2) sprintf(line, " Traction ctrl %3s", tc_on ? "on" : "off");
     else {
       if (bests[i - 1] > 0) format_time(a, bests[i - 1]);
       sprintf(line, "%c%-8s%9s", i - 1 == track ? '>' : ' ', TRACKS[i - 1].name, a);
@@ -1655,6 +1735,7 @@ static void menu(void) {
       sel = (sel + 1) % MENU_ITEMS;
     } else if (eadk_keyboard_key_down(hit, eadk_key_ok) || eadk_keyboard_key_down(hit, eadk_key_exe)) {
       if (sel == MENU_ITEMS - 1) controls = true;
+      else if (sel == MENU_ITEMS - 2) tc_on = !tc_on;
       else {
         if (sel > 0) select_track(sel - 1);
         break;
@@ -1736,7 +1817,11 @@ static int autopilot(void) {
     int a = car.near_idx + k, b = a + 3, c = a + 6;
     if (c >= n_pts) break;
     float turn = fabsf(wrap_angle(atan2f(px[c] - px[b], pz[c] - pz[b]) - atan2f(px[b] - px[a], pz[b] - pz[a])));
-    if (turn > 1e-3f) limit = fminf(limit, sqrtf(0.8f * TUNE(T_GRIP) * 9.0f / turn));
+    if (turn > 1e-3f) {  // with downforce the grip grows with the speed: settle v and the grip at v together
+      float v = sqrtf(0.8f * TUNE(T_GRIP) * 9.0f / turn);
+      for (int it = 0; it < 4; it++) v = sqrtf(0.8f * grip_at(fminf(v, TUNE(T_TOP))) * 9.0f / turn);
+      limit = fminf(limit, v);
+    }
   }
   static bool braking;  // hold the brake down to the corner speed, as a person would; flickering it reads as taps
   if (car.speed > limit + 2) braking = true;
