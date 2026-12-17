@@ -1012,7 +1012,7 @@ static const v3 LIGHT = {0.42f, 0.82f, -0.38f};
 static void setup_camera(void) {
   float fx = sinf(car.cam_yaw), fz = cosf(car.cam_yaw);
   float ahead = car.gx * fx + car.gz * fz;  // look along the slope, not into it
-  cam_pos = (v3){car.x - fx * 8.5f, car.cam_y + 3.4f, car.z - fz * 7.5f};
+  cam_pos = (v3){car.x - fx * 8.0f, car.cam_y + 3.4f, car.z - fz * 8.0f};  // straight behind, whatever the heading
   v3 target = {car.x + fx * 4.0f, car.cam_y + 0.8f + ahead * 4.0f, car.z + fz * 4.0f};
   cam_f = vnorm(vsub(target, cam_pos));
   cam_r = vnorm((v3){cam_f.z, 0, -cam_f.x});
