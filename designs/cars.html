@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Apex: formula car drafts</title>
+<style>
+  :root { --bg: #16181b; --card: #202328; --line: #2e3238; --text: #e8eaed; --dim: #9aa1aa; --acc: #ffb734; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  header { padding: 20px 24px 8px; }
+  h1 { margin: 0 0 4px; font-size: 20px; }
+  header p { margin: 0; color: var(--dim); max-width: 900px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; padding: 12px 24px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 1; }
+  .controls label { display: flex; align-items: center; gap: 8px; color: var(--dim); }
+  .seg { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .seg button { background: none; border: 0; color: var(--dim); padding: 6px 12px; font: inherit; cursor: pointer; }
+  .seg button.on { background: var(--acc); color: #1a1a1a; }
+  .seg button:focus-visible, input:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+  input[type=range] { accent-color: var(--acc); width: 160px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(500px, 1fr)); gap: 16px; padding: 16px 24px 32px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .card h2 { margin: 0; font-size: 16px; display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+  .card h2 small { color: var(--dim); font-weight: normal; font-size: 13px; white-space: nowrap; }
+  .card p { margin: 4px 0 10px; color: var(--dim); }
+  canvas { width: 480px; height: 360px; max-width: 100%; image-rendering: pixelated; display: block; border-radius: 4px; cursor: grab; background: #000; }
+  .stats { display: flex; gap: 16px; margin-top: 8px; color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .stats b { color: var(--text); font-weight: 600; }
+  .note { padding: 0 24px 28px; color: var(--dim); max-width: 900px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Apex: formula car drafts</h1>
+  <p>Each car is drawn by a copy of the game's renderer: same 320 × 240 pixels, lighting, painter's sorting and chase camera, shown at 1.5× so you see what the calculator shows. Drag a view to turn the car. "Polygons" is what the car adds to a frame: now, and the most over a full turn of the game camera.</p>
+</header>
+<div class="controls">
+  <div class="seg" role="group" aria-label="Camera">
+    <button data-view="game" class="on">Game camera</button>
+    <button data-view="close">Close-up</button>
+    <button data-view="side">Side</button>
+    <button data-view="top">Top</button>
+  </div>
+  <label>Angle <input id="yaw" type="range" min="-180" max="180" value="0"></label>
+  <label><input id="spin" type="checkbox"> Turn slowly</label>
+  <label>Steering <input id="steer" type="range" min="-35" max="35" value="0"></label>
+</div>
+<div class="grid" id="grid"></div>
+<p class="note">Porting: every part is a call the game already has (<code>emit_car_block</code> for blocks, <code>emit_wheel</code>), plus two small new ones: a rod (a long thin box drawn without its end caps) and a plate (one flat polygon, seen from either side) for the wishbones. Parts marked "on the body" share the body's sort key as the current car's cabin and wings do; the rest sort by their own centre.</p>
+
+<script>
+"use strict";
+// ---- The game's renderer, ported (src/main.c: emit, emit_face, fill_poly, sort_key, setup_camera) ----
+const W = 320, H = 240, HUD_H = 20, FOCAL = 228, VIEW_CY = HUD_H + (H - HUD_H) / 2, NEAR_Z = 0.3;
+const rgb = (r, g, b) => ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+function mix(a, b, t) {
+  if (t <= 0) return a;
+  if (t >= 1) return b;
+  const ar = a >> 11, ag = (a >> 5) & 63, ab = a & 31, br = b >> 11, bg = (b >> 5) & 63, bb = b & 31;
+  return ((ar + (br - ar) * t | 0) << 11) | ((ag + (bg - ag) * t | 0) << 5) | (ab + (bb - ab) * t | 0);
+}
+const shade = (c, k) => mix(0, c, k);
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const LIGHT = [0.42, 0.82, -0.38];
+
+const C = {
+  sky: rgb(88, 160, 226), fog: rgb(206, 226, 238), grass: rgb(92, 158, 70), roadA: rgb(84, 88, 96), roadB: rgb(92, 96, 104),
+  line: rgb(226, 228, 230), tyre: rgb(30, 31, 34), hub: rgb(150, 156, 164), hud: rgb(23, 24, 27),
+  orange: rgb(255, 170, 40), cabin: rgb(40, 52, 64), carbon: rgb(34, 36, 40), white: rgb(236, 238, 240),
+  red: rgb(222, 44, 40), teal: rgb(20, 168, 152), helmet: rgb(250, 226, 70), grey: rgb(120, 126, 134),
+};
+
+let cam = { pos: [0, 0, 0], r: [1, 0, 0], u: [0, 1, 0], f: [0, 0, 1] }, horizon = 0;
+function setCamera(view, yawDeg) {
+  const yaw = yawDeg * Math.PI / 180, fx = Math.sin(yaw), fz = Math.cos(yaw);
+  let pos, target;
+  if (view === "game") pos = [-fx * 8.5, 3.4, -fz * 7.5], target = [fx * 4, 0.8, fz * 4];            // as in the game
+  else if (view === "close") pos = [-fx * 6.4, 2.6, -fz * 6.4], target = [0, 0.4, 0];
+  else if (view === "side") { const s = yaw + Math.PI / 2; pos = [Math.sin(s) * 6.2, 0.9, Math.cos(s) * 6.2]; target = [0, 0.5, 0]; }
+  else { pos = [-fx * 0.6, 8.5, -fz * 0.6]; target = [0, 0, 0]; }
+  const f = norm(sub(target, pos)), r = norm([f[2], 0, -f[0]]), u = cross(f, r);
+  cam = { pos, r, u, f };
+  const flat = norm([f[0], 0, f[2]]);
+  horizon = VIEW_CY - FOCAL * dot(flat, u) / dot(flat, f);
+}
+const camDepth = p => dot(sub(p, cam.pos), cam.f);
+
+let polys = [], partKey = null, carPolys = 0, layer = 0;
+function emit(pts, c) {
+  const cs = pts.map(p => { const d = sub(p, cam.pos); return [dot(d, cam.r), dot(d, cam.u), dot(d, cam.f)]; });
+  const depth = cs.reduce((s, p) => s + p[2], 0) / cs.length, out = [];
+  for (let i = 0; i < cs.length; i++) {
+    const a = cs[i], b = cs[(i + 1) % cs.length], ain = a[2] >= NEAR_Z, bin = b[2] >= NEAR_Z;
+    if (ain) out.push(a);
+    if (ain !== bin) { const t = (NEAR_Z - a[2]) / (b[2] - a[2]); out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, NEAR_Z]); }
+  }
+  if (out.length < 3) return;
+  const x = out.map(p => W / 2 + FOCAL * p[0] / p[2]), y = out.map(p => VIEW_CY - FOCAL * p[1] / p[2]);
+  if (Math.max(...y) < HUD_H || Math.min(...y) > H || Math.max(...x) < 0 || Math.min(...x) > W) return;
+  polys.push({ x, y, c, layer, key: partKey ?? depth, depth });
+  if (layer === 3) carPolys++;
+}
+// Face of a convex solid: wound away from the solid's centre, culled if facing away, lit (emit_face)
+function face(pts, c, centre) {
+  let n = cross(sub(pts[1], pts[0]), sub(pts[2], pts[0]));
+  const fc = [0, 1, 2].map(k => pts.reduce((s, p) => s + p[k], 0) / pts.length);
+  if (dot(n, sub(fc, centre)) < 0) n = n.map(v => -v);
+  if (dot(n, sub(cam.pos, fc)) <= 0) return;
+  emit(pts, shade(c, 0.5 + 0.5 * Math.max(0, dot(norm(n), LIGHT))));
+}
+// Plate: one flat polygon, lit from whichever side faces the camera (new: for wishbones)
+function plate(pts, c) {
+  let n = norm(cross(sub(pts[1], pts[0]), sub(pts[2], pts[0])));
+  if (dot(n, sub(cam.pos, pts[0])) < 0) n = n.map(v => -v);
+  emit(pts, shade(c, 0.5 + 0.5 * Math.max(0, dot(n, LIGHT))));
+}
+// Hexahedron, corners by bits (1 = +x, 2 = +y, 4 = +z); faces: mask bit k draws face k (emit_hexa)
+const HEXA = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+function hexa(v, c, mask = 63) {
+  const centre = [0, 1, 2].map(k => v.reduce((s, p) => s + p[k], 0) / 8);
+  HEXA.forEach((f, k) => { if (mask >> k & 1) face(f.map(i => v[i]), c, centre); });
+}
+// emit_car_block: a box with the top's front edge lowered by nose and the top inset by the tapers
+function block(x0, x1, y0, y1, z0, z1, nose = 0, tx = 0, tzf = 0, tzr = 0, c) {
+  const v = [];
+  for (let i = 0; i < 8; i++) {
+    const top = i & 2, front = i & 4;
+    const lx = i & 1 ? x1 - (top ? tx : 0) : x0 + (top ? tx : 0);
+    const lz = front ? z1 - (top ? tzf : 0) : z0 + (top ? tzr : 0);
+    v.push([lx, top ? y1 - (front ? nose : 0) : y0, lz]);
+  }
+  hexa(v, c);
+}
+// Rod (new): a square-section bar from a to b, drawn without its end caps
+function rod(a, b, t, c) {
+  const d = norm(sub(b, a)), up = Math.abs(d[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+  const s = norm(cross(up, d)), u = cross(d, s), v = [];
+  for (let k = 0; k < 8; k++) {
+    const o = k & 4 ? b : a, ss = (k & 1 ? 1 : -1) * t / 2, uu = (k & 2 ? 1 : -1) * t / 2;
+    v.push([0, 1, 2].map(i => o[i] + s[i] * ss + u[i] * uu));
+  }
+  hexa(v, c, 0b111100);
+}
+// emit_wheel: hexagonal prism across the car, sorted by its outer face
+function wheel(cx, cz, r, w, steer, c = C.tyre) {
+  const cy = r, xin = cx > 0 ? cx - w / 2 : cx + w / 2, xout = cx > 0 ? cx + w / 2 : cx - w / 2;
+  const cs = Math.cos(steer), sn = Math.sin(steer), rin = [], rout = [];
+  for (let k = 0; k < 6; k++) {
+    const a = 0.3 + k * Math.PI / 3, dy = r * Math.sin(a), dz = r * Math.cos(a);
+    for (const o of [0, 1]) {
+      const dx = (o ? xout : xin) - cx, rx = dx * cs + dz * sn, rz = -dx * sn + dz * cs;
+      (o ? rout : rin)[k] = [cx + rx, cy + dy, cz + rz];
+    }
+  }
+  partKey = camDepth([cx > 0 ? cx + 0.2 : cx - 0.2, cy, cz]);
+  const centre = [cx, cy, cz];
+  for (let k = 0; k < 6; k++) { const j = (k + 1) % 6; face([rin[k], rin[j], rout[j], rout[k]], c, centre); }
+  face(rout, C.hub, centre);
+  face(rin, c, centre);
+  partKey = null;
+}
+
+// ---- Scene: sky, grass and a stretch of road, as the game draws them ----
+function scenery() {
+  layer = 0;
+  for (let z = -40; z < 120; z += 3) {
+    partKey = null;
+    emit([[7, 0, z], [7, 0, z + 3], [-7, 0, z + 3], [-7, 0, z]], (Math.floor(z / 6) & 1) ? C.roadA : C.roadB);
+    for (const s of [-1, 1]) emit([[s * 7, 0, z], [s * 7, 0, z + 3], [s * 6.65, 0, z + 3], [s * 6.65, 0, z]], C.line);
+  }
+}
+
+// ---- Cars: parts in car space (x right, y up, z forward; wheels sit on y = 0) ----
+// part kinds: b = block [x0,x1,y0,y1,z0,z1,nose,taperX,taperFront,taperRear], r = rod [a, b, thickness],
+// p = plate [points]; m: mirrored to the other side; g: on the body (shares the body's key, minus kb)
+const CARS = [
+  {
+    name: "Current car", tag: "for comparison",
+    blurb: "What's in the game now.",
+    wheels: { x: 1.0, zf: 1.5, zr: -1.45, rf: 0.46, rr: 0.46, wf: 0.4, wr: 0.4 },
+    parts: [
+      { b: [-0.76, 0.76, 0.22, 0.66, -2.2, 2.0, 0.24, 0.04, 0.12, 0.05], c: "orange", g: 0 },
+      { b: [-0.95, 0.95, 0.12, 0.22, 2.0, 2.45], c: "cabin", g: 0 },
+      { b: [-0.58, 0.58, 0.66, 1.06, -1.15, 0.6, 0, 0.1, 0.55, 0.2], c: "cabin", g: 0.01 },
+      { b: [-0.1, 0.1, 0.6, 0.9, -2.1, -1.98], c: "cabin", g: 0.01 },
+      { b: [-0.88, 0.88, 0.9, 1.0, -2.3, -1.9], c: "orange", g: 0.02 },
+    ],
+  },
+  {
+    name: "B2 · Modern, revised", tag: "red, white and carbon",
+    blurb: "Longer wheelbase and a car about 3:1 long to wide, close to a real formula car. The nose and tub are wider and taller. The floor sits clear of the road on a carbon plank. Each wheel has an upright, and both wishbones run from it into the body (front) or gearbox (rear). Nose pylons hold the front wing; a pillar holds the rear wing.",
+    wheels: { x: 1.1, zf: 2.0, zr: -1.7, rf: 0.44, rr: 0.48, wf: 0.38, wr: 0.52 },
+    parts: [
+      { b: [-0.85, 0.85, 0.2, 0.26, -1.3, 1.2], c: "carbon", g: 0 },                               // floor plank
+      { b: [-0.26, 0.26, 0.28, 0.6, 1.0, 3.05, 0.16, 0.07, 0.25, 0], c: "red", g: 0 },             // nose
+      { b: [-0.44, 0.44, 0.24, 0.76, -0.7, 1.15, 0, 0.1, 0.4, 0], c: "red", g: 0 },                // tub
+      { b: [0.44, 0.86, 0.26, 0.62, -1.3, 0.55, 0.12, 0.08, 0.3, 0.5], c: "red", g: 0, m: 1 },     // sidepods
+      { b: [-0.24, 0.24, 0.6, 1.06, -1.9, -0.55, 0, 0.07, 0, 0.7], c: "red", g: 0.01 },            // engine cover
+      { b: [-0.22, 0.22, 0.26, 0.56, -2.45, -1.3], c: "carbon", g: 0 },                            // gearbox
+      { b: [-0.025, 0.025, 0.7, 1.12, -2.25, -1.3, 0, 0, 0.5, 0], c: "white", g: 0.015 },          // fin
+      { b: [-0.13, 0.13, 0.74, 1.0, -0.42, -0.1], c: "white", g: 0.02 },                           // helmet
+      { r: [[0.32, 0.76, -0.55], [0.15, 1.04, -0.02], 0.06], c: "carbon", g: 0.03, m: 1 },         // halo
+      { r: [[-0.15, 1.04, -0.02], [0.15, 1.04, -0.02], 0.06], c: "carbon", g: 0.03 },
+      { r: [[0, 0.74, 0.5], [0, 1.04, 0.0], 0.06], c: "carbon", g: 0.03 },
+      { r: [[0.13, 0.3, 2.65], [0.13, 0.12, 2.75], 0.06], c: "carbon", m: 1 },                     // front wing pylons
+      { b: [-1.35, 1.35, 0.07, 0.12, 2.55, 3.1], c: "carbon" },                                    // front wing
+      { b: [0.3, 1.35, 0.15, 0.21, 2.5, 2.72], c: "white", m: 1 },                                 // its upper flaps
+      { b: [1.3, 1.37, 0.07, 0.36, 2.5, 3.15], c: "red", m: 1 },                                   // its endplates
+      { r: [[0, 0.55, -2.35], [0, 1.08, -2.55], 0.08], c: "carbon" },                              // rear wing pillar
+      { b: [-0.95, 0.95, 1.08, 1.15, -2.8, -2.35], c: "carbon" },                                  // rear wing
+      { b: [-0.95, 0.95, 1.19, 1.26, -2.68, -2.45], c: "red" },                                    // its flap
+      { b: [0.95, 1.01, 0.55, 1.32, -2.9, -2.25], c: "carbon", m: 1 },                             // its endplates
+      { b: [0.8, 0.91, 0.24, 0.7, 1.92, 2.08], c: "carbon", m: 1 },                                // front uprights
+      { r: [[0.2, 0.5, 1.65], [0.82, 0.64, 2.0], 0.06], c: "carbon", m: 1 },                       // front upper V
+      { r: [[0.2, 0.5, 2.35], [0.82, 0.64, 2.0], 0.06], c: "carbon", m: 1 },
+      { r: [[0.24, 0.3, 1.6], [0.82, 0.28, 2.0], 0.06], c: "carbon", m: 1 },                       // front lower V
+      { r: [[0.24, 0.3, 2.4], [0.82, 0.28, 2.0], 0.06], c: "carbon", m: 1 },
+      { b: [0.74, 0.84, 0.26, 0.74, -1.78, -1.62], c: "carbon", m: 1 },                            // rear uprights
+      { r: [[0.2, 0.52, -1.4], [0.76, 0.68, -1.7], 0.06], c: "carbon", m: 1 },                     // rear upper V
+      { r: [[0.2, 0.52, -2.0], [0.76, 0.68, -1.7], 0.06], c: "carbon", m: 1 },
+      { r: [[0.2, 0.3, -1.35], [0.76, 0.3, -1.7], 0.06], c: "carbon", m: 1 },                      // rear lower V
+      { r: [[0.2, 0.3, -2.05], [0.76, 0.3, -1.7], 0.06], c: "carbon", m: 1 },
+    ],
+  },
+  {
+    name: "B · first draft", tag: "for comparison",
+    blurb: "Low long nose, wide two-element front wing, undercut sidepods, a halo over the cockpit, a fin on the engine cover and a wide, flat rear wing. Suspension as real rods: a V upper and lower arm at each wheel.",
+    wheels: { x: 1.08, zf: 1.75, zr: -1.5, rf: 0.44, rr: 0.48, wf: 0.38, wr: 0.5 },
+    parts: [
+      { b: [-0.18, 0.18, 0.18, 0.36, 0.7, 2.75, 0.06, 0.05, 0.2, 0], c: "red", g: 0 },             // nose
+      { b: [-0.38, 0.38, 0.12, 0.6, -0.8, 0.95, 0, 0.08, 0.35, 0], c: "red", g: 0 },               // tub
+      { b: [0.38, 0.82, 0.12, 0.5, -1.15, 0.45, 0.14, 0.08, 0.3, 0.45], c: "red", g: 0, m: 1 },    // sidepods
+      { b: [-0.2, 0.2, 0.5, 0.92, -1.7, -0.5, 0, 0.06, 0, 0.6], c: "red", g: 0.01 },               // engine cover
+      { b: [-0.025, 0.025, 0.55, 0.98, -2.0, -1.2, 0, 0, 0.45, 0], c: "white", g: 0.015 },         // fin
+      { b: [-0.12, 0.12, 0.58, 0.82, -0.45, -0.15], c: "white", g: 0.02 },                         // helmet
+      { r: [[0.28, 0.62, -0.5], [0.13, 0.86, -0.02], 0.06], c: "carbon", g: 0.03, m: 1 },          // halo
+      { r: [[-0.13, 0.86, -0.02], [0.13, 0.86, -0.02], 0.06], c: "carbon", g: 0.03 },
+      { r: [[0, 0.58, 0.42], [0, 0.86, 0.0], 0.06], c: "carbon", g: 0.03 },
+      { b: [-1.3, 1.3, 0.06, 0.11, 2.35, 2.85], c: "carbon" },                                     // front wing
+      { b: [0.3, 1.3, 0.14, 0.2, 2.3, 2.5], c: "white", m: 1 },                                    // its upper flaps
+      { b: [1.25, 1.32, 0.06, 0.32, 2.3, 2.9], c: "red", m: 1 },                                   // its endplates
+      { b: [-0.92, 0.92, 0.95, 1.02, -2.45, -2.05], c: "carbon" },                                 // rear wing
+      { b: [-0.92, 0.92, 1.06, 1.13, -2.35, -2.15], c: "red" },                                    // its flap
+      { b: [0.92, 0.98, 0.45, 1.18, -2.55, -1.95], c: "carbon", m: 1 },                            // its endplates
+      { r: [[0.36, 0.5, 1.45], [0.89, 0.6, 1.75], 0.05], c: "carbon", m: 1 },                      // front arms
+      { r: [[0.36, 0.5, 2.05], [0.89, 0.6, 1.75], 0.05], c: "carbon", m: 1 },
+      { r: [[0.3, 0.2, 1.4], [0.89, 0.28, 1.75], 0.05], c: "carbon", m: 1 },
+      { r: [[0.3, 0.2, 2.1], [0.89, 0.28, 1.75], 0.05], c: "carbon", m: 1 },
+      { r: [[0.5, 0.5, -1.2], [0.8, 0.66, -1.5], 0.05], c: "carbon", m: 1 },                       // rear arms
+      { r: [[0.5, 0.5, -1.8], [0.8, 0.66, -1.5], 0.05], c: "carbon", m: 1 },
+      { r: [[0.32, 0.18, -1.15], [0.8, 0.28, -1.5], 0.05], c: "carbon", m: 1 },
+      { r: [[0.32, 0.18, -1.85], [0.8, 0.28, -1.5], 0.05], c: "carbon", m: 1 },
+    ],
+  },
+];
+
+function drawCar(car, steer) {
+  layer = 3;
+  const w = car.wheels;
+  wheel(-w.x, w.zf, w.rf, w.wf, steer);
+  wheel(w.x, w.zf, w.rf, w.wf, steer);
+  wheel(-w.x, w.zr, w.rr, w.wr, 0);
+  wheel(w.x, w.zr, w.rr, w.wr, 0);
+  const body = camDepth([0, 0.5, 0]);
+  for (const part of car.parts) {
+    for (const side of part.m ? [1, -1] : [1]) {
+      const c = C[part.c];
+      const mx = p => [p[0] * side, p[1], p[2]];
+      let centre;
+      if (part.b) { const b = part.b; centre = [(b[0] + b[1]) / 2 * side, (b[2] + b[3]) / 2, (b[4] + b[5]) / 2]; }
+      else { const pts = part.r ? [part.r[0], part.r[1]] : part.p; centre = mx([0, 1, 2].map(k => pts.reduce((s, p) => s + p[k], 0) / pts.length)); }
+      partKey = part.g !== undefined ? body - part.g : camDepth(centre);
+      if (part.b) {
+        const [x0, x1, ...rest] = part.b.concat([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).slice(0, 10);
+        side > 0 ? block(x0, x1, ...rest, c) : block(-x1, -x0, ...rest, c);
+      } else if (part.r) rod(mx(part.r[0]), mx(part.r[1]), part.r[2], c);
+      else plate(part.p.map(mx), c);
+    }
+  }
+  partKey = null;
+}
+
+// ---- Raster: the game's fill rule, into 565 pixels ----
+function render(ctx, img, car, view, yaw, steer) {
+  setCamera(view, yaw);
+  polys = []; carPolys = 0;
+  if (view !== "top") scenery();
+  drawCar(car, steer);
+  polys.sort((p, q) => ((p.layer === 3) - (q.layer === 3)) || (q.key - p.key) || (p.layer - q.layer) || (q.depth - p.depth));
+  const px = new Uint16Array(W * H);
+  for (let y = HUD_H; y < H; y++) {
+    const d = y - horizon, c = view === "top" ? C.roadB : d < 0 ? mix(C.fog, C.sky, -d / 110) : mix(C.fog, C.grass, d / 30);
+    px.fill(c, y * W, y * W + W);
+  }
+  px.fill(C.hud, 0, HUD_H * W);
+  for (const p of polys) {
+    const n = p.x.length, ya = Math.max(HUD_H, Math.floor(Math.min(...p.y))), yb = Math.min(H - 1, Math.ceil(Math.max(...p.y)));
+    for (let y = ya; y <= yb; y++) {
+      const yc = y + 0.5;
+      let xl = 1e9, xr = -1e9;
+      for (let i = 0; i < n; i++) {
+        const k = (i + 1) % n, ay = p.y[i], by = p.y[k];
+        if ((ay <= yc && yc < by) || (by <= yc && yc < ay)) {
+          const x = p.x[i] + (yc - ay) * (p.x[k] - p.x[i]) / (by - ay);
+          xl = Math.min(xl, x), xr = Math.max(xr, x);
+        }
+      }
+      if (xl > xr) continue;
+      const a = Math.max(0, Math.ceil(xl - 0.5)), b = Math.min(W, Math.ceil(xr - 0.5));
+      px.fill(p.c, y * W + a, y * W + Math.max(a, b));
+    }
+  }
+  const data = img.data;
+  for (let i = 0; i < W * H; i++) {
+    const c = px[i], r = c >> 11, g = (c >> 5) & 63, b = c & 31;
+    data[i * 4] = r << 3 | r >> 2; data[i * 4 + 1] = g << 2 | g >> 4; data[i * 4 + 2] = b << 3 | b >> 2; data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return carPolys;
+}
+
+// ---- Page ----
+const state = { view: "game", yaw: 0, steer: 0 };
+const cards = CARS.map(car => {
+  const el = document.createElement("section");
+  el.className = "card";
+  el.innerHTML = `<h2>${car.name}<small>${car.tag}</small></h2><p>${car.blurb}</p><canvas width="${W}" height="${H}" aria-label="${car.name}, rendered as on the calculator"></canvas><div class="stats"><span>Polygons now <b class="now">0</b></span><span>Most over a full turn <b class="max">0</b></span></div>`;
+  document.getElementById("grid").append(el);
+  const canvas = el.querySelector("canvas"), ctx = canvas.getContext("2d");
+  let maxPolys = 0;
+  for (let a = -180; a < 180; a += 5) { setCamera("game", a); polys = []; carPolys = 0; drawCar(car, 0); maxPolys = Math.max(maxPolys, carPolys); }
+  el.querySelector(".max").textContent = maxPolys;
+  let drag = null;
+  canvas.addEventListener("pointerdown", e => { drag = e.clientX; canvas.setPointerCapture(e.pointerId); canvas.style.cursor = "grabbing"; });
+  canvas.addEventListener("pointermove", e => { if (drag === null) return; setYaw(state.yaw + (e.clientX - drag) * 0.6); drag = e.clientX; });
+  canvas.addEventListener("pointerup", () => { drag = null; canvas.style.cursor = "grab"; });
+  return { car, ctx, img: ctx.createImageData(W, H), now: el.querySelector(".now") };
+});
+function draw() {
+  for (const c of cards) c.now.textContent = render(c.ctx, c.img, c.car, state.view, state.yaw, state.steer);
+}
+const yawIn = document.getElementById("yaw");
+function setYaw(v) { state.yaw = ((v + 540) % 360) - 180; yawIn.value = state.yaw; draw(); }
+yawIn.addEventListener("input", () => setYaw(+yawIn.value));
+document.getElementById("steer").addEventListener("input", e => { state.steer = e.target.value * Math.PI / 180; draw(); });
+document.querySelectorAll(".seg button").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll(".seg button").forEach(x => x.classList.toggle("on", x === b));
+  state.view = b.dataset.view; draw();
+}));
+let last = 0;
+function tick(t) {
+  if (document.getElementById("spin").checked && t - last > 50) { last = t; setYaw(state.yaw + 2); }
+  requestAnimationFrame(tick);
+}
+draw();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

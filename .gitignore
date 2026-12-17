@@ -1,0 +1,4 @@
+output/
+graphify-out/
+*.bin
+.DS_Store

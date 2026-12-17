@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Apex: track drafts</title>
+<style>
+  :root { --bg: #16181b; --card: #202328; --line: #2e3238; --text: #e8eaed; --dim: #9aa1aa; --acc: #ffb734; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  header { padding: 20px 24px 8px; }
+  h1 { margin: 0 0 4px; font-size: 20px; }
+  header p { margin: 0; color: var(--dim); max-width: 900px; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; padding: 10px 24px 0; color: var(--dim); font-size: 13px; }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -2px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 16px; padding: 16px 24px 32px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; }
+  .card h2 { margin: 0; font-size: 16px; display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+  .card h2 small { color: var(--dim); font-weight: normal; font-size: 13px; }
+  .card p { margin: 4px 0 10px; color: var(--dim); min-height: 84px; }
+  canvas { width: 100%; display: block; border-radius: 6px; background: #1b1d21; }
+  .map { aspect-ratio: 1; }
+  .profile { height: 90px; margin-top: 8px; }
+  .label { color: var(--dim); font-size: 12px; margin-top: 8px; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; font-size: 13px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .stats b { display: block; color: var(--text); font-size: 15px; }
+  details { margin-top: 10px; color: var(--dim); font-size: 13px; }
+  details ol { margin: 6px 0 0; padding-left: 22px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Apex: track drafts</h1>
+  <p>Each track is laid out from its piece list (straights and arcs, with a width and a rise for each), walked exactly as the game builds it, smoothed the same way, and checked by <code>tools/track_check.py</code>: no overlaps, no folded corners, no slope steeper than 0.2. Road colour shows height.</p>
+</header>
+<div class="legend"><span><i style="background:#3c82eb"></i>Start</span><span><i style="background:#fad228"></i>Checkpoint</span><span><i style="background:#e1322d"></i>Finish</span><span><i style="background:linear-gradient(90deg,#5b6068,#e3e6ea)"></i>Low → high</span></div>
+<div class="grid" id="grid"></div>
+<script>
+"use strict";
+const TRACKS = [{"name": "Current track", "tag": "for comparison", "blurb": "What's in the game now: wide, rolling, fast sweepers and two big open corners, with some long straights.", "p": [[110.0, 0.0, 15.0, 0, 0.0, "start straight"], [170.0, 50.0, 15.0, 0, 6.0, "fast left sweeper, climbing"], [60.0, 0.0, 15.0, 0, 6.0, "over a crest"], [140.0, -65.0, 16.0, 0, -12.0, "fast right, downhill: flat out if the line's right"], [60.0, 0.0, 16.0, 0, 0.0, ""], [42.0, 150.0, 19.0, 0, 0.0, "hairpin left: wide, room to drift or to cut late"], [60.0, 0.0, 15.0, 1, 6.0, "CP1, climbing"], [110.0, -40.0, 15.0, 0, 2.0, "fast esses"], [110.0, 40.0, 15.0, 0, 0.0, ""], [80.0, 0.0, 15.0, 0, 0.0, ""], [52.0, -180.0, 18.0, 0, 0.0, "long right-hander: a wide line or a tight one"], [70.0, 0.0, 15.0, 1, -4.0, "CP2"], [220.0, 25.0, 15.0, 0, -4.0, "flat-out kink"], [70.0, 0.0, 15.0, 0, 7.0, "up a hill"], [85.0, -90.0, 16.0, 0, -7.0, "right over the top and down"], [50.0, 0.0, 15.0, 1, 0.0, "CP3"], [60.0, -35.0, 16.0, 0, 0.0, "flick left-right, straight-lined at speed"], [60.0, 35.0, 16.0, 0, 0.0, ""], [120.0, 0.0, 15.0, 0, 0.0, "finish straight"], [45.0, 0.0, 15.0, 2, 0.0, "run-off past the arch"]]}, {"name": "Ridge", "tag": "hill climb, technical", "blurb": "A narrower road (12 to 13 half width against 15 now) that climbs about 70% higher than the current track and never runs straight for long. Climbing S-bends, blind crests along the ridge, then a long curving drop into a hairpin, so braking downhill is the skill.", "p": [[60.0, 0.0, 13.0, 0, 0.0, "start"], [120.0, 35.0, 13.0, 0, 8.0, "climbing left"], [70.0, -40.0, 13.0, 0, 8.0, "climbing right"], [45.0, -60.0, 14.0, 0, 2.0, "right at the top"], [50.0, 40.0, 12.0, 1, -1.0, "CP1, over the crest and left"], [90.0, 30.0, 12.0, 0, 0.0, "along the ridge: left"], [90.0, -35.0, 12.0, 0, 0.0, "and right"], [200.0, -30.0, 13.0, 0, -17.0, "the drop, curving right"], [32.0, 170.0, 17.0, 0, 0.0, "hairpin left at the bottom"], [150.0, -25.0, 13.0, 0, 10.0, "climb back up"], [60.0, -60.0, 13.0, 1, 3.0, "CP2, right over a crest"], [60.0, 20.0, 13.0, 0, -3.0, ""], [36.0, -150.0, 16.0, 0, 0.0, "tight right hairpin"], [90.0, 30.0, 13.0, 0, -3.0, ""], [140.0, 45.0, 13.0, 0, 8.0, "long uphill left"], [40.0, -20.0, 12.0, 1, 0.0, "CP3"], [70.0, -80.0, 13.0, 0, -10.0, "downhill right"], [60.0, 70.0, 13.0, 0, -2.0, "left"], [60.0, 0.0, 13.0, 0, 0.0, "finish"], [45.0, 0.0, 13.0, 2, 0.0, "run-off past the arch"]]}, {"name": "Flow", "tag": "always turning, drifting", "blurb": "Wide and nearly flat, but it never stops turning: chained fast sweepers, a three-turn slalom, a right-left flick and three big drift corners. Little height, all rhythm. The time is in linking one corner into the next without lifting.", "p": [[60.0, 0.0, 16.0, 0, 0.0, "start"], [90.0, -60.0, 16.0, 0, 0.0, "fast right"], [70.0, 70.0, 16.0, 0, 2.0, "into a left"], [40.0, -120.0, 18.0, 0, 0.0, "drift right"], [50.0, 0.0, 15.0, 0, 0.0, ""], [60.0, 90.0, 17.0, 0, -2.0, "left"], [120.0, -40.0, 16.0, 1, 0.0, "CP1, fast right"], [30.0, -100.0, 17.0, 0, 0.0, "tight right..."], [30.0, 100.0, 17.0, 0, 0.0, "...flicked left"], [100.0, -30.0, 16.0, 0, 3.0, ""], [50.0, 160.0, 19.0, 0, 0.0, "big drift hairpin left"], [80.0, -50.0, 16.0, 1, -3.0, "CP2"], [70.0, 60.0, 16.0, 0, 0.0, "slalom"], [70.0, -60.0, 16.0, 0, 0.0, ""], [70.0, 60.0, 16.0, 0, 0.0, ""], [45.0, -140.0, 18.0, 0, 0.0, "drift right"], [40.0, 0.0, 15.0, 1, 0.0, "CP3"], [110.0, 50.0, 16.0, 0, 0.0, "sweeping left"], [90.0, -45.0, 16.0, 0, 0.0, "and right"], [60.0, 0.0, 16.0, 0, 0.0, "finish"], [45.0, 0.0, 16.0, 2, 0.0, "run-off past the arch"]]}];
+const SMOOTH = 7;
+function walk(pieces) {
+  let x = 0, z = 0, h = 0, w = pieces[0][2];
+  const pts = [{ x, z, w, y: 0 }], gates = [];
+  for (const [size, deg, hw, gate, rise] of pieces) {
+    if (gate) gates.push({ i: pts.length - 1, kind: gate });
+    const ang = deg * Math.PI / 180, len = deg ? Math.abs(ang) * size : size, w0 = w;
+    const steps = Math.max(1, Math.round(len / 3));
+    for (let k = 1; k <= steps; k++) {
+      const hm = h - ang / steps / 2;
+      h -= ang / steps;
+      x += Math.sin(hm) * len / steps; z += Math.cos(hm) * len / steps; w = w0 + (hw - w0) * k / steps;
+      pts.push({ x, z, w, y: pts[pts.length - 1].y + rise / steps });
+    }
+  }
+  let ys = pts.map(p => p.y);
+  for (let pass = 0; pass < 2; pass++) {
+    ys = ys.map((_, i) => { let s = 0; for (let k = -SMOOTH; k <= SMOOTH; k++) s += ys[Math.max(0, Math.min(ys.length - 1, i + k))]; return s / (2 * SMOOTH + 1); });
+  }
+  pts.forEach((p, i) => p.y = ys[i]);
+  return { pts, gates };
+}
+function hex(c) { return "#" + c.map(v => Math.round(v).toString(16).padStart(2, "0")).join(""); }
+const LOW = [91, 96, 104], HIGH = [227, 230, 234];
+const maxH = Math.max(...TRACKS.map(t => Math.max(...walk(t.p).pts.map(p => p.y))));
+
+for (const t of TRACKS) {
+  const { pts, gates } = walk(t.p);
+  const len = pts.slice(1).reduce((s, p, i) => s + Math.hypot(p.x - pts[i].x, p.z - pts[i].z), 0);
+  const ys = pts.map(p => p.y), climb = pts.slice(1).reduce((s, p, i) => s + Math.max(0, p.y - pts[i].y), 0);
+  const tight = Math.min(...t.p.filter(p => p[1]).map(p => p[0]));
+  const el = document.createElement("section");
+  el.className = "card";
+  el.innerHTML = `<h2>${t.name}<small>${t.tag}</small></h2><p>${t.blurb}</p>
+    <canvas class="map" aria-label="${t.name}: map from above"></canvas>
+    <div class="label">Height along the lap</div><canvas class="profile" aria-label="${t.name}: height along the lap"></canvas>
+    <div class="stats"><span>Length<b>${Math.round(len)}</b></span><span>Highest<b>${Math.max(...ys).toFixed(1)}</b></span><span>Total climb<b>${climb.toFixed(1)}</b></span>
+    <span>Road half width<b>${Math.min(...t.p.map(p => p[2]))}–${Math.max(...t.p.map(p => p[2]))}</b></span><span>Tightest corner<b>r ${tight}</b></span><span>Corners<b>${t.p.filter(p => p[1]).length}</b></span></div>
+    <details><summary>Pieces</summary><ol>${t.p.map(p => `<li>${p[1] ? `arc r ${p[0]}, ${p[1] > 0 ? "left" : "right"} ${Math.abs(p[1])}°` : `straight ${p[0]}`}, half width ${p[2]}${p[4] ? `, rise ${p[4]}` : ""}${p[5] ? ` — ${p[5]}` : ""}</li>`).join("")}</ol></details>`;
+  document.getElementById("grid").append(el);
+
+  // map
+  const map = el.querySelector(".map"), S = 900;
+  map.width = map.height = S;
+  const span = Math.max(Math.max(...pts.map(p => p.x)) - Math.min(...pts.map(p => p.x)), Math.max(...pts.map(p => p.z)) - Math.min(...pts.map(p => p.z))) + 50;
+  const ctx = map.getContext("2d"), k = S / span;
+  const cx = (Math.min(...pts.map(p => p.x)) + Math.max(...pts.map(p => p.x))) / 2, cz = (Math.min(...pts.map(p => p.z)) + Math.max(...pts.map(p => p.z))) / 2;
+  const X = p => S / 2 + (p.x - cx) * k, Y = p => S / 2 - (p.z - cz) * k;  // +x is the driver's right
+  ctx.lineCap = "round";
+  for (const pass of [0, 1]) {
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i];
+      ctx.beginPath(); ctx.moveTo(X(a), Y(a)); ctx.lineTo(X(b), Y(b));
+      if (pass === 0) { ctx.strokeStyle = "#0e0f11"; ctx.lineWidth = (b.w + 2.5) * 2 * k; }
+      else { const f = maxH ? b.y / maxH : 0; ctx.strokeStyle = hex(LOW.map((v, j) => v + (HIGH[j] - v) * f)); ctx.lineWidth = b.w * 2 * k; }
+      ctx.stroke();
+    }
+  }
+  const mark = (i, col) => {
+    const p = pts[i], q = pts[Math.min(i + 1, pts.length - 1)], dx = q.x - p.x, dz = q.z - p.z, l = Math.hypot(dx, dz) || 1;
+    const nx = -dz / l * p.w, nz = dx / l * p.w;
+    ctx.beginPath(); ctx.moveTo(X({ x: p.x + nx, z: p.z + nz }), Y({ x: p.x + nx, z: p.z + nz })); ctx.lineTo(X({ x: p.x - nx, z: p.z - nz }), Y({ x: p.x - nx, z: p.z - nz }));
+    ctx.strokeStyle = col; ctx.lineWidth = 3 * k + 2; ctx.stroke();
+  };
+  mark(0, "#3c82eb");
+  for (const g of gates) mark(g.i, g.kind === 2 ? "#e1322d" : "#fad228");
+  // 100-unit scale bar
+  ctx.fillStyle = "#9aa1aa"; ctx.fillRect(20, S - 30, 100 * k, 4); ctx.font = "22px -apple-system, sans-serif"; ctx.fillText("100", 24 + 100 * k, S - 22);
+
+  // profile
+  const pr = el.querySelector(".profile"), PW = 900, PH = 180;
+  pr.width = PW; pr.height = PH;
+  const pc = pr.getContext("2d");
+  let d = 0; const dist = pts.map((p, i) => i ? (d += Math.hypot(p.x - pts[i - 1].x, p.z - pts[i - 1].z)) : 0);
+  const longest = Math.max(...TRACKS.map(tt => { const w = walk(tt.p).pts; return w.slice(1).reduce((s, p, i) => s + Math.hypot(p.x - w[i].x, p.z - w[i].z), 0); }));
+  const PX = s => 10 + s / longest * (PW - 20), PY = y => PH - 14 - y / Math.max(maxH, 1) * (PH - 34);
+  pc.beginPath(); pc.moveTo(PX(0), PY(0));
+  pts.forEach((p, i) => pc.lineTo(PX(dist[i]), PY(p.y)));
+  pc.lineTo(PX(dist[dist.length - 1]), PY(0)); pc.closePath();
+  pc.fillStyle = "#3a3f47"; pc.fill();
+  pc.beginPath(); pts.forEach((p, i) => i ? pc.lineTo(PX(dist[i]), PY(p.y)) : pc.moveTo(PX(0), PY(p.y)));
+  pc.strokeStyle = "#e3e6ea"; pc.lineWidth = 3; pc.stroke();
+  for (const g of gates) { pc.fillStyle = g.kind === 2 ? "#e1322d" : "#fad228"; pc.fillRect(PX(dist[g.i]) - 2, 8, 4, PH - 22); }
+}
+</script>
+</body>
+</html>

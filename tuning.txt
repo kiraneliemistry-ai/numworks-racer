@@ -1,0 +1,28 @@
+Top speed	98.643
+Engine power	33.421
+Brake power	48.000
+Coasting slowdown	9.801
+Tyre grip	73.843
+Front end grip	0.910
+Rear grip balance	0.960
+Tyre stiffness	7.200
+Grip left when sliding	0.900
+Throttle/brake use up grip	0.850
+Weight transfer	0.120
+Yaw inertia	1.530
+Max steer angle (rad)	0.300
+Steer speed in	4.000
+Steer speed back to centre	7.000
+Speed where steering halves	120.000
+Steering slip limit	1.000
+Drift angle at 30 (rad)	0.201
+Drift angle hold strength	100.000
+Fishtail damping	4.000
+Rear grip in a drift	0.700
+Rear grip on handbrake	0.300
+Handbrake slowdown	50.000
+Speed lost per second sliding	0.150
+Drift angle shrink with speed	0.800
+Steering grip at top speed	0.300
+Camera follow speed	7.333
+FPS cap	60
