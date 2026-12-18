@@ -2203,10 +2203,10 @@ int main(int argc, char* argv[]) {
       continue;
     }
     // Inverted T on the keypad: ( accelerate, x brake/reverse, 6 left, / right; 4 handbrake
-    int keys = (eadk_keyboard_key_down(kb, eadk_key_left_parenthesis) ? K_UP : 0) |
-               (eadk_keyboard_key_down(kb, eadk_key_multiplication) ? K_DOWN : 0) |
-               (eadk_keyboard_key_down(kb, eadk_key_six) ? K_LEFT : 0) |
-               (eadk_keyboard_key_down(kb, eadk_key_division) ? K_RIGHT : 0) |
+    int keys = (eadk_keyboard_key_down(kb, eadk_key_left_parenthesis) || eadk_keyboard_key_down(kb, eadk_key_up) ? K_UP : 0) |
+               (eadk_keyboard_key_down(kb, eadk_key_multiplication) || eadk_keyboard_key_down(kb, eadk_key_down) ? K_DOWN : 0) |
+               (eadk_keyboard_key_down(kb, eadk_key_six) || eadk_keyboard_key_down(kb, eadk_key_left) ? K_LEFT : 0) |
+               (eadk_keyboard_key_down(kb, eadk_key_division) || eadk_keyboard_key_down(kb, eadk_key_right) ? K_RIGHT : 0) |
                (eadk_keyboard_key_down(kb, eadk_key_four) ? K_HAND : 0);
     uint64_t now = eadk_timing_millis();
     float dt = (now - last) / 1000.0f;
