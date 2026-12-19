@@ -27,7 +27,7 @@ extern float apex_scale;
 #define UI_W ((int)(W / VIEW_SCALE))  // the HUD and menus keep calculator-pixel coordinates
 #define HUD_H 20
 #define HUD_PX ((int)(HUD_H * VIEW_SCALE))
-#define STRIP_H 22  // (H - HUD_H) / STRIP_H strips
+#define STRIP_H 44  // (H - HUD_H) / STRIP_H strips: each one reads every polygon, and reads of RAM are slow on the calculator
 #define VIEW_CY (HUD_PX + (H - HUD_PX) / 2)
 #define FOCAL (228.0f * VIEW_SCALE)  // ~70 degree horizontal field of view on the calculator
 #define NEAR_Z 0.3f
@@ -71,8 +71,8 @@ static v3 vnorm(v3 a) {
 #define WW_R 0.53f
 
 // ---- Palette (no purple) ----
-static color C_SKY_TOP, C_FOG, C_GRASS, C_ROAD_A, C_ROAD_B, C_UNDER, C_WALL_A, C_WALL_B, C_CAR, C_CABIN, C_TRIM,
-    C_TYRE, C_HUB, C_HUD_BG, C_HUD_TX, C_HUD_ACC, C_LINE_B, C_LINE_W, C_SKID, C_START, C_GATE, C_GATE_DONE, C_FINISH, C_GHOST, C_GHOST_DARK, C_AHEAD, C_LIGHT_STOP, C_LIGHT_GO, C_LIGHT_OFF;
+static color C_SKY_TOP, C_FOG, C_GRASS, C_ROAD_A, C_ROAD_B, C_KICK_A, C_KICK_B, C_DECK_A, C_DECK_B, C_LAND_A, C_LAND_B, C_UNDER, C_WALL_A, C_WALL_B, C_CAR, C_CABIN, C_TRIM,
+    C_TYRE, C_HUB, C_HUD_BG, C_HUD_TX, C_HUD_ACC, C_LINE_B, C_LINE_W, C_SKID, C_START, C_GATE, C_GATE_DONE, C_FINISH, C_GHOST, C_GHOST_DARK, C_AHEAD, C_LIGHT_STOP, C_LIGHT_GO, C_LIGHT_OFF, C_FLAP;
 
 // ---- Track: built from pieces, like a track editor: straights and arcs, each easing the road to its own
 // half width. Point to point: start line, three checkpoints, finish arch, then a short run-off to a wall.
@@ -94,21 +94,62 @@ static color C_SKY_TOP, C_FOG, C_GRASS, C_ROAD_A, C_ROAD_B, C_UNDER, C_WALL_A, C
 #define PITCH_W 14.0f
 #define ROLL_W 12.0f
 #define SUSP_Z 0.75f      // damping, of critical: settles with a trace of overshoot
-#define LOAD_MIN 0.3f     // the lightest a crest can make the car: it goes light, never airborne
+#define LOAD_MIN 0.3f     // the lightest a crest makes the car: past that it leaves the ground (a sharp lip)
 #define LOAD_SENS 0.8f    // grip grows as load^this: tyres grip a little less than in proportion to their load
 #define ROLL_GAIN 0.1f    // body lean at full cornering grip, rad (more than life, to be seen)
+#define ROLL_PROG 1.5f    // progressive springs: roll stiffness grows by this much more at the bump stops
 #define PITCH_VIS 0.7f    // body pitch per share of load moved between the axles, rad (more than life)
 #define KERB_FOLLOW 24.0f // the body follows the wheels over kerbs this briskly, rad/s: stiff, so it rattles too
 #define KERB_Z 0.8f       // and damped, so it settles rather than rocking
 #define KERB_BUMP 0.08f   // the kerb's bumps, of its height
 #define KERB_PITCH 1.5f   // the body's pitch over the bumps, against the wheels' own (more than life, to be seen)
+#define PITCH_K2 1.8f     // the body's pitch inertia over its mass (radius of gyration squared), units^2
+#define REST (GRAVITY / (HEAVE_W * HEAVE_W))  // the springs' compression at rest
+#define BUMP 0.32f        // the springs' travel past rest, to the bump stops (the ground model never asks more: load 2.5)
+// The wings sit well behind the centre of mass, so the air turns the car to point along its path, as a weathervane:
+// in pitch and in yaw, rad/s^2 per rad (of the angle off its path) per speed^2; and damps its turning, per speed
+#define AERO_TURN 0.0045f
+#define AERO_DAMP 0.04f
+#define AIR_LOAD 0.5f
+// In the air, speeding the wheels up turns the body the other way, nose up, and braking them tips it nose down (as a
+// motocross rider's throttle and rear brake). Only while their speed changes: the throttle spins them up towards the
+// engine's limit, the brake down to a stop, each quickly at first and then less and less, so the turn fades to nothing.
+// WHEEL_K: the body's pitch rate per unit change of the wheels' surface speed; the time constants in s.
+#define WHEEL_K 0.02f
+#define WHEEL_MAX 130.0f
+#define SPIN_UP_T 0.35f
+#define SPIN_DOWN_T 0.25f     // the road asking less than this of the car's weight hands it to the rigid body (air_body)
 #define DROOP 0.06f       // the most the body is drawn rising off its springs
+// Jump travel: off the ground the springs let the wheels down DROOP_AIR of their usual extension further (eased in
+// over DROOP_T s), so a landing meets the road sooner and is slowed over a longer stroke; with the wheels down it
+// eases away over DROOP_OUT s, and only then is the car back on the ground model (which hasn't it)
+#define DROOP_AIR 0.5f
+#define DROOP_T 0.15f
+#define DROOP_OUT 0.3f
+// DRS, as in a qualifying lap: the rear wing's flap opens in a zone and shuts on the brake or a lift. Here it works
+// by itself: open along a straight (on or off the throttle, shut on the brakes) (a zone ends DRS_RUN before the next bend, so it shuts before the
+// braking zone) and on jumps, where it stays open through the air.
+// Open, the wing makes DRS_DF less downforce and the drag at speed is DRS_DRAG less.
+#define DRS_RUN 8         // points of straight ahead (3 units each) that make a zone
+#define DRS_DF 0.25f
+#define DRS_DRAG 0.15f
+// The rear wing, a "Macarena" (Ferrari's, 2026): a main plane and two flaps, each leading onto the one behind it
+// over a narrow slot. For DRS the top flap turns on an axle along its leading edge, up and over, to lie upside down
+// with its trailing edge forward: the drag goes. Its axle is high up the flap, so the leading edge flicks out behind.
+#define FLAP_SHUT 0.85f   // the top flap's angle up from pointing straight back (rad): shut...
+#define FLAP_OPEN 3.05f   // ...and turned over, open
+#define FLAP_CHORD 0.26f
+#define FLAP_PIVOT 0.8f   // where its axle is, along it from the leading edge
+#define SINK 0.16f        // and sinking onto them (a hard landing): its floor stays clear of the road
 #define HEAVE_VIS 1.5f    // body drop per unit of spring compression (drawn a little larger than life)
 #define SUSP_PIVOT 0.3f   // height the body pitches and rolls about
 enum { G_NONE, G_CP, G_FINISH };
 // deg 0: a straight `size` long; else an arc of radius `size`, + turns left. gate: at its start. rise: height
 // gained over the piece, smoothed (SMOOTH).
-typedef struct { float size, deg, hw; uint8_t gate; float rise, wide; } Piece;
+// jump, the parts of a table top: 1 the takeoff's transition (a steady curve up from level), 3 its lip (straight on
+// at the angle the curve reached), 4 the deck (the table), 5 the knuckle (curving over from the deck), 6 the landing
+// (straight down), 2 its run-out (easing back to level). Drawn in their own colours: takeoff, deck, landing.
+typedef struct { float size, deg, hw; uint8_t gate; float rise, wide; uint8_t jump; } Piece;
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"  // the pieces leave wide out: 0  // wide: the inside wall moved out this far, the room kerbed
 #define SMOOTH 7
 // Easy to get round, hard to be quick: the road is wide everywhere (15+ half width, a car is 2.4 across)
@@ -186,10 +227,54 @@ static const Piece FLOW[] = {
     {60, 0, 16, 0, 0},            // finish
     {45, 0, 16, G_FINISH, 0},     // run-off past the arch
 };
+// Jumps: a test track for flight. Sharp-lipped kickers (the track isn't smoothed), each cleared by two car
+// lengths and more at speed, between easy bends.
+// Table tops, built as dirt jumps are: a smooth transition longer than the car up to a straight lip; a flat deck at
+// the lip's height, so a short jump rolls across it rather than into a gap; a rounded knuckle; and a landing at the
+// takeoff's angle but steeper, as built (a thrown thing comes down at the angle it left, so a landing at that angle
+// runs alongside a fast car's path and it floats far down it), from where a car at about 50
+// clears the deck to past where one at 65-70 comes down, easing out level; slower ones land on the deck. s, the lip's slope, is 2 x the transition's rise over its length.
+static const Piece JUMPS[] = {
+    {70, 0, 22, 0, 0},                // start, widening
+    {24, 0, 26, 0, 2.4f, 0, 1},       // a small table top, s 0.2: transition...
+    {6, 0, 26, 0, 1.2f, 0, 3},        // lip (a car length)
+    {22, 0, 30, 0, 0, 0, 4},          // deck
+    {20, 0, 32, 0, -3, 0, 5},         // knuckle, rounded
+    {100, 0, 32, 0, -30, 0, 6},       // landing, 0.3: wide, so there's no need of walls in the air
+    {40, 0, 30, 0, -6, 0, 2},         // run-out
+    {60, 70, 16, 0, 0},               // left
+    {60, 0, 22, G_CP, 0},             // CP1: straight at the jump
+    {28, 0, 26, 0, 4.2f, 0, 1},       // a bigger one, s 0.3
+    {6, 0, 26, 0, 1.8f, 0, 3},
+    {55, 0, 30, 0, 0, 0, 4},
+    {20, 0, 32, 0, -4.5f, 0, 5},
+    {125, 0, 32, 0, -56, 0, 6},       // 0.45
+    {50, 0, 30, 0, -11.25f, 0, 2},
+    {60, -90, 16, 0, 0},              // right
+    {70, 0, 22, G_CP, 0},             // CP2
+    {32, 0, 26, 0, 5.6f, 0, 1},       // the big one, s 0.35
+    {6, 0, 26, 0, 2.1f, 0, 3},
+    {67, 0, 30, 0, 0, 0, 4},
+    {20, 0, 32, 0, -5, 0, 5},
+    {140, 0, 34, 0, -70, 0, 6},       // 0.5
+    {60, 0, 30, 0, -15, 0, 2},
+    {50, 80, 16, 0, 0},               // left at the bottom
+    {60, 0, 22, G_CP, 0},             // CP3
+    {28, 0, 26, 0, 4.2f, 0, 1},       // a last one, s 0.3
+    {6, 0, 26, 0, 1.8f, 0, 3},
+    {51, 0, 30, 0, 0, 0, 4},
+    {20, 0, 32, 0, -4.5f, 0, 5},
+    {125, 0, 32, 0, -56, 0, 6},
+    {50, 0, 30, 0, -11.25f, 0, 2},
+    {40, 0, 20, 0, 0},
+    {45, 0, 16, G_FINISH, 0},         // run-off past the arch
+};
 // kerb: share of each bend kerbed; kerb_deg: only bends turning at least this far get one
-typedef struct { const char* name; const Piece* p; int n; float kerb, kerb_deg; } Track;
-#define TRACK(name, a, kerb, kerb_deg) {name, a, (int)(sizeof a / sizeof a[0]), kerb, kerb_deg}
-static const Track TRACKS[] = {TRACK("Valley", PIECES, 1, 0), TRACK("Ridge", RIDGE, 0.6f, 40), TRACK("Flow", FLOW, 1, 0)};
+// sharp: heights left unsmoothed, so a ramp's lip is a lip
+typedef struct { const char* name; const Piece* p; int n; float kerb, kerb_deg; bool sharp; } Track;
+#define TRACK(name, a, kerb, kerb_deg, ...) {name, a, (int)(sizeof a / sizeof a[0]), kerb, kerb_deg, __VA_ARGS__}
+static const Track TRACKS[] = {TRACK("Valley", PIECES, 1, 0), TRACK("Ridge", RIDGE, 0.6f, 40), TRACK("Flow", FLOW, 1, 0),
+                               TRACK("Jumps", JUMPS, 1, 0, true)};
 #define N_TRACKS (int)(sizeof TRACKS / sizeof TRACKS[0])
 static int track;  // the one being driven
 #define N_CPS 3
@@ -197,7 +282,9 @@ static int n_pts, gate_idx[N_CPS + 1];  // checkpoints, then the finish
 static float px[MAX_PTS], pz[MAX_PTS], nx[MAX_PTS], nz[MAX_PTS], hw[MAX_PTS];  // n = unit normal to the left
 static float ry[MAX_PTS];  // road height
 static bool bridge[MAX_PTS];  // this point's road passes over another stretch: a deck, not a bank down to the ground
-static float kerb_x[MAX_PTS];  // the kerb's extra width there (a piece's wide)
+static float kerb_x[MAX_PTS];
+static bool drs_zone[MAX_PTS];  // DRS may open here: a straight (60 units on, near enough level in heading) or a jump
+static uint8_t jump_t[MAX_PTS];  // the stretch ending at each point is a kicker (1) or a landing (2)  // the kerb's extra width there (a piece's wide)
 static uint8_t kerb_t[MAX_PTS];  // raised kerb on the stretch ending at each point: 1 left, 2 right; 4, 8: the
                                  // rest of that kerbed bend's inside, edged in plain white so the kerb stands alone; 16: a bend
                                  // too gentle for a kerb, edged in white like a straight
@@ -237,6 +324,7 @@ static bool kerbed_join(const Track* t, int p, int q) {
   return a->deg * b->deg > 0 && b->size < 150 && fabsf(b->deg) >= t->kerb_deg;
 }
 
+static float wrap_angle(float a);
 static void build_track(void) {
   const Track* t = &TRACKS[track];
   float x = 0, z = 0, h = 0, w = t->p[0].hw;
@@ -246,7 +334,7 @@ static void build_track(void) {
   for (int p = 0; p < t->n; p++) {
     const Piece* pc = &t->p[p];
     if (pc->gate) gate_idx[g++] = n_pts - 1;
-    float ang = pc->deg * 0.017453293f, len = pc->deg ? fabsf(ang) * pc->size : pc->size, w0 = w;
+    float ang = pc->deg * 0.017453293f, len = pc->deg ? fabsf(ang) * pc->size : pc->size, w0 = w, y0 = ry[n_pts - 1];
     int steps = (int)(len / 3.0f + 0.5f);
     if (steps < 1) steps = 1;
     for (int k = 1; k <= steps && n_pts < MAX_PTS; k++) {
@@ -260,7 +348,9 @@ static void build_track(void) {
       // and out. After x, z: the pieces after it are where they were.
       float e = pc->wide * fminf(1, 2.5f * sinf(3.1415927f * (k - 0.5f) / steps)), sg = pc->deg > 0 ? 1 : -1;
       px[n_pts] -= cosf(hm) * e / 2 * sg, pz[n_pts] += sinf(hm) * e / 2 * sg, hw[n_pts] += e / 2, kerb_x[n_pts] = e;
-      ry[n_pts] = ry[n_pts - 1] + pc->rise / steps;
+      float uk = (float)k / steps;
+      ry[n_pts] = pc->jump == 1 || pc->jump == 5 ? y0 + pc->rise * uk * uk : pc->jump == 2 ? y0 + pc->rise * (1 - (1 - uk) * (1 - uk)) : ry[n_pts - 1] + pc->rise / steps;
+      jump_t[n_pts] = pc->jump;
       float u = (k - 0.5f) / steps;  // the middle of the bend, or on into a kerbed bend the same way next to it
       bool mid = fabsf(u - 0.5f) <= t->kerb / 2 || kerbed_join(t, p, p + (u > 0.5f ? 1 : -1));
       int inside = pc->deg > 0 ? 1 : 2;  // the bends that get kerbs
@@ -274,7 +364,13 @@ static void build_track(void) {
     nx[i] = -tz / l;
     nz[i] = tx / l;
   }
-  smooth(ry);
+  if (!t->sharp) smooth(ry);
+  for (int i = 0; i < n_pts; i++) {
+    float turn = 0;
+    for (int k = i + 1; k < i + DRS_RUN && k + 1 < n_pts; k++)
+      turn += fabsf(wrap_angle(atan2f(px[k + 1] - px[k], pz[k + 1] - pz[k]) - atan2f(px[k] - px[k - 1], pz[k] - pz[k - 1])));
+    drs_zone[i] = jump_t[i] || (i + DRS_RUN < n_pts && turn < 0.2f);
+  }
   for (int i = 0; i < n_pts; i++) {
     bridge[i] = false;
     for (int j = 0; j < n_pts && !bridge[i]; j++) {
@@ -305,11 +401,18 @@ typedef struct {
   float drift_mix;     // 0..1: the drift's effects fade in and out over 0.2 s
   float drift_target;  // the drift angle being steered to, eased towards the target for this speed
   float y, gx, gz;       // height of the road under the car, and its slope (height gained per unit x, z)
+  // air: the rigid body model (air_body) has the car, off the ground or nearly: y, rising at vy, is its own (where
+  // the road would be under it at rest), air_pitch (nose up, rad) and air_w its attitude; gx, gz show that attitude
+  bool air, contact;     // contact: a wheel on the road
+  float vy, air_pitch, air_w, axle_f[2];  // axle_f: the front and rear axles' contact force, per unit of mass
+  float air_x, air_z, wheel_v;
+  bool drs; float drs_open;  // the flap: 0 shut, 1 open (moving over DRS_T)    // where it left the road
   bool on_kerb;          // wheels on a raised kerb
   // Suspension, stepped with the physics; _v: rates. heave: spring compression past the static ride (the load on
   // the tyres follows it). pitch: share of the load moved onto the front axle. roll: body lean, rad, right side up.
   // ride, kroll, kpitch: the body raised, rolled (right up) and pitched (nose up) by kerbs under its wheels.
   float heave, heave_v, pitch, pitch_v, roll, roll_v, ride, ride_v, kroll, kroll_v, kpitch, kpitch_v;
+  float droop;  // 0 on the ground, easing to 1 in the air: the jump travel let out
   float load;            // load on the tyres: 1 on the level, less over a crest, more in a dip
   float vert;            // what the road asks of the load, less 1: speed^2 x its vertical curvature / gravity, and slope
   float kerb_phase;      // where the wheels are along the kerb's bumps (0..1)
@@ -325,7 +428,9 @@ static Car car;
 static int wall_hits, max_polys;
 static int dropped;  // polygons refused for want of room (the self-test wants none)  // self-test statistics
 static float top_speed, load_lo = 9, load_hi;  // self-test: the fastest, lightest and heaviest seen
-static int slide_frames, drift_frames;
+static int slide_frames, drift_frames, air_frames, n_jumps, drs_frames;
+static float longest_jump;
+static bool was_contact = true;
 
 // Tyre marks: a ring of short ground strips laid by the rear wheels while the car slides
 #define MAX_SKIDS 160
@@ -336,23 +441,26 @@ static float skid_last[4][3];  // last mark point of each wheel
 static bool tc_on = true;      // traction control (the menu turns it off)
 
 // ---- Ghost: every run is recorded 10 times a second; the best finished run replays as a see-through car.
-// Packed in 16-bit numbers: x, z to 1/8 unit, height to 1/256, heading to 1/10000 rad. Kept until the app quits.
+// Packed in 16-bit numbers: x, z to 1/8 unit, height to 1/100, heading and pitch in the air to 1/10000 rad (pitch
+// GROUNDED on the road, where the ghost takes the road's slope). Kept until the app quits.
 #define GHOST_HZ 10
 #define MAX_GHOST (90 * GHOST_HZ)  // 90 s: a run longer than that keeps only its first 90 s
-typedef struct { int16_t x, z, y, h; } Sample;
+typedef struct { int16_t x, z, y, h, p; } Sample;
+#define GROUNDED INT16_MIN
 static Sample rec[MAX_GHOST], ghost[MAX_GHOST];
 static int rec_n, ghost_n;
 static float race_clock;  // time since the car first moved; keeps going after the finish, so the ghost does too
 
 static void record_sample(void) {
   if (rec_n < MAX_GHOST)
-    rec[rec_n++] = (Sample){(int16_t)lrintf(car.x * 8), (int16_t)lrintf(car.z * 8), (int16_t)lrintf(car.y * 256),
-                            (int16_t)lrintf(car.heading * 10000)};
+    rec[rec_n++] = (Sample){(int16_t)lrintf(car.x * 8), (int16_t)lrintf(car.z * 8), (int16_t)lrintf(car.y * 100),
+                            (int16_t)lrintf(car.heading * 10000), car.air ? (int16_t)lrintf(car.air_pitch * 10000) : GROUNDED};
 }
 
 // ---- Saving the ghost and best time, so they outlast the app and its updates: one file per track (by its
 // place in TRACKS), kept even if that track's layout is changed
-#define SAVE_MAGIC 0x31585041u  // "APX1"
+#define SAVE_MAGIC 0x32585041u  // "APX2"; "APX1" files, from before the ghost kept its pitch, are read too
+#define SAVE_MAGIC_1 0x31585041u
 static char save_name[12] = "apex.bin";  // the calculator's file name for this track's: apex.bin, apex2.bin, ...
 typedef struct { uint32_t magic, track; float best; uint32_t n; } SaveHead;
 static bool persist;            // off in the self-test
@@ -504,9 +612,17 @@ static void save_ghost(void) {
 static void load_ghost(void) {
   SaveHead h;
   size_t n = load_bytes(&h, sizeof h, ghost, sizeof ghost);  // straight into the ghost: unused unless it checks out
-  if (n < sizeof h || h.magic != SAVE_MAGIC || h.n < 2 || h.n > MAX_GHOST ||
-      n < sizeof h + h.n * sizeof(Sample) || !(h.best > 0 && h.best < 1000))
+  bool old = n >= sizeof h && h.magic == SAVE_MAGIC_1;  // 8-byte samples, all on the road
+  size_t size = old ? 4 * sizeof(int16_t) : sizeof(Sample);
+  if (n < sizeof h || (h.magic != SAVE_MAGIC && !old) || h.n < 2 || h.n > MAX_GHOST || n < sizeof h + h.n * size ||
+      !(h.best > 0 && h.best < 1000))
     return;
+  if (old)  // spread them out to the new size, from the end so none is overwritten before it's moved
+    for (int i = (int)h.n - 1; i >= 0; i--) {
+      int16_t q[4];
+      memcpy(q, (char*)ghost + i * size, size);
+      ghost[i] = (Sample){q[0], q[1], (int16_t)(q[2] * 100 / 256), q[3], GROUNDED};  // their height was to 1/256
+    }
   ghost_n = (int)h.n;
   car.best_time = h.best;
 }
@@ -560,6 +676,82 @@ static void wall_contact(float ox, float oz, float push) {
   car.speed = car.vx * sinf(car.heading) + car.vz * cosf(car.heading);
 }
 
+static int nearest_point(float x, float z, int around);
+// The road surface under (x, z), o to the left of the centre line, near point i: curved between the points (a cubic
+// through each end's height and slope) so the slope changes smoothly, not in a step at each point. How far along:
+// measured on the car's own line (this stretch moved sideways along each end's normal), so on a bend each stretch
+// hands over to the next at the same height, not with a small step every point. Of the stretches either side of
+// point i, the one (x, z) is along on that line. Gives the stretch a..a+1, how far along it (t) and the slope along
+// the road; returns the height.
+static float road_at(float x, float z, int i, float o, int* pa, float* pt, float* along) {
+  int a = 0, b = 0;
+  float t = 0;
+  for (int k = -1; k <= 0; k++) {
+    int ka = i + k, kb = ka + 1;
+    if (ka < 0 || kb >= n_pts) continue;
+    float kx = px[kb] + nx[kb] * o - px[ka] - nx[ka] * o, kz = pz[kb] + nz[kb] * o - pz[ka] - nz[ka] * o, kl2 = fmaxf(kx * kx + kz * kz, 0.01f);
+    float kt = ((x - px[ka] - nx[ka] * o) * kx + (z - pz[ka] - nz[ka] * o) * kz) / kl2;
+    if (!b || kt >= 0) a = ka, b = kb, t = fmaxf(0, fminf(1, kt));
+  }
+  float len = hypotf(px[b] - px[a], pz[b] - pz[a]);
+  float ma = road_slope(a) * len, mb = road_slope(b) * len, t2 = t * t, t3 = t2 * t;
+  *pa = a, *pt = t;
+  *along = (ry[a] * (6 * t2 - 6 * t) + ma * (3 * t2 - 4 * t + 1) + ry[b] * (6 * t - 6 * t2) + mb * (3 * t2 - 2 * t)) / len;
+  return ry[a] * (2 * t3 - 3 * t2 + 1) + ma * (t3 - 2 * t2 + t) + ry[b] * (3 * t2 - 2 * t3) + mb * (t3 - t2);
+}
+
+// The car off the ground, or nearly: a rigid body over two axles, each on a spring and damper (half the heave
+// spring each, so at rest it sits as on the ground) pressing on the road under that axle, along the road's normal.
+// It pitches as they push, by its inertia; with no wheel down only gravity and the wings act. Sets the load and
+// the front axle's share of it (less a half, in front), and the heave the body is drawn with.
+// The road under the axle l along the car (pitched by cos ct): its height, and its slope (height per unit x, z)
+static float axle_road(float l, float ct, float* sx, float* sz) {
+  float ax = car.x + sinf(car.heading) * l * ct, az = car.z + cosf(car.heading) * l * ct, along, t;
+  int i = nearest_point(ax, az, car.near_idx), a;
+  float g = road_at(ax, az, i, (ax - px[i]) * nx[i] + (az - pz[i]) * nz[i], &a, &t, &along);
+  float dl = hypotf(px[a + 1] - px[a], pz[a + 1] - pz[a]);
+  *sx = (px[a + 1] - px[a]) / dl * along, *sz = (pz[a + 1] - pz[a]) / dl * along;
+  return g;
+}
+
+static float downforce(float v);
+// Pressed lower into progressive springs (downforce, a dip), the body is stiffer in roll: it leans less for the
+// same cornering force, though the load still moves across as much (shift undoes this)
+static float roll_stiff(void) { return 1 + ROLL_PROG * fmaxf(0, car.heave) / BUMP; }
+enum { K_UP = 1, K_DOWN = 2, K_LEFT = 4, K_RIGHT = 8, K_HAND = 16 };
+static void air_body(float h, float* front, int keys) {
+  float s = sinf(car.heading), c = cosf(car.heading), ct = cosf(car.air_pitch), st = sinf(car.air_pitch);
+  float fv = 0, m = 0, pen_sum = 0, rate_sum = 0, ext = DROOP_AIR * REST * car.droop;  // ext: the jump travel
+  for (int k = 0; k < 2; k++) {
+    float l = k ? WR : WF, sx, sz, g = axle_road(l, ct, &sx, &sz);
+    float pen = g - (car.y + l * st) + REST;  // spring compression
+    float rate = sx * car.vx + sz * car.vz - (car.vy + l * ct * car.air_w);  // the road rising under the axle, less the axle
+    bool stop = pen > REST + BUMP;  // on the bump stop: stiff, and soaks up the blow rather than throwing the car back up
+    float f = pen > -ext ? fmaxf(0, HEAVE_W * HEAVE_W / 2 * (pen + ext + 8 * fmaxf(0, pen - REST - BUMP)) + SUSP_Z * HEAVE_W * rate * (stop ? 4 : 1)) : 0;
+    float n = sqrtf(1 + sx * sx + sz * sz);
+    car.vx -= f * sx / n * h, car.vz -= f * sz / n * h;  // the normal leans back on an up slope: a down ramp speeds it on
+    fv += f / n, m += f / n * l * ct;
+    car.axle_f[k] = f;
+    pen_sum += fmaxf(pen, -ext), rate_sum += pen > -ext ? rate : 0;
+  }
+  float vf = car.vx * s + car.vz * c, vl = car.vx * c - car.vz * s, v2 = vf * vf + vl * vl + car.vy * car.vy, v = sqrtf(v2);
+  car.vy += (fv - GRAVITY * (1 + downforce(fabsf(vf)) * (1 - DRS_DF * car.drs_open))) * h;
+  float off_pitch = car.air_pitch - atan2f(car.vy, fmaxf(fabsf(vf), 1)), off_yaw = atan2f(vl, fmaxf(fabsf(vf), 1));
+  float aero = car.axle_f[0] + car.axle_f[1] > 0 ? 0 : 1;  // with a wheel down the tyres have it (as on the ground)
+  float dw = keys & K_DOWN ? -car.wheel_v / SPIN_DOWN_T : keys & K_UP ? (WHEEL_MAX - car.wheel_v) / SPIN_UP_T : 0;
+  if (car.contact) dw = 0;  // a wheel down: the road holds the wheels to the car's speed
+  car.wheel_v += dw * h;
+  float ctrl = WHEEL_K * dw;
+  car.air_w += (m / PITCH_K2 + aero * (ctrl - AERO_TURN * v2 * sinf(off_pitch) - AERO_DAMP * v * car.air_w)) * h;
+  car.yaw_rate += aero * (AERO_TURN * v2 * sinf(off_yaw) - AERO_DAMP * v * car.yaw_rate) * h;
+  car.y += car.vy * h, car.air_pitch += car.air_w * h;
+  float sum = car.axle_f[0] + car.axle_f[1];
+  car.load = fminf(sum / GRAVITY, 2.5f), car.contact = sum > 0;  // the tyres, as on the ground, use no more than 2.5
+  car.droop += car.contact ? -car.droop * fminf(1, h / DROOP_OUT) : (1 - car.droop) * fminf(1, h / DROOP_T);
+  *front = sum > 0 ? car.axle_f[0] / sum - 0.5f : 0;
+  car.heave = fminf(pen_sum / 2 - REST, BUMP), car.heave_v = rate_sum / 2;  // drawn: the wheels hang when nothing presses them
+}
+
 static int nearest_point(float x, float z, int around) {
   int best = around;
   float bd = 1e9f;
@@ -572,7 +764,6 @@ static int nearest_point(float x, float z, int around) {
   return best;
 }
 
-enum { K_UP = 1, K_DOWN = 2, K_LEFT = 4, K_RIGHT = 8, K_HAND = 16 };
 
 // Tuning: one table, so the Mac build's side panel can change any of these live.
 // The car is a "bicycle model": one front and one rear tyre, each making sideways force from its slip angle
@@ -651,6 +842,8 @@ static float tyre(float alpha, float fmax) {
 static float force_delta = NAN;  // tools/fit only: a fixed front-wheel angle in place of the steering
 #endif
 static void physics(int keys, float h) {
+  float front_air = 0;  // in the air model, the front axle's share of the contact load, less a half
+  if (car.air) air_body(h, &front_air, keys);
   float vf = car.vx * sinf(car.heading) + car.vz * cosf(car.heading);
   float vl = car.vx * cosf(car.heading) - car.vz * sinf(car.heading);
   float w = car.yaw_rate;
@@ -663,12 +856,15 @@ static void physics(int keys, float h) {
   // Load: the springs carry the body over the road, which asks for 1 + vert of the car's weight (less over a
   // crest, more in a dip). Short of 1 that eases towards a floor, so the car goes light but stays on the road;
   // the springs and dampers spread any change out, so grip fades in and out instead of snapping.
-  float want = 1 + car.vert;
-  if (want < 1) want = LOAD_MIN + (1 - LOAD_MIN) * expf((want - 1) / (1 - LOAD_MIN));
-  want += downforce(fabsf(vf));  // the wings: pressed into the springs, so the body squats at speed
-  want = fminf(want, 2.5f);
-  spring(&car.heave, &car.heave_v, GRAVITY * (want - 1) / (HEAVE_W * HEAVE_W), HEAVE_W, SUSP_Z, h);
-  car.load = fmaxf(0.8f * LOAD_MIN, 1 + (HEAVE_W * HEAVE_W * car.heave + 2 * SUSP_Z * HEAVE_W * car.heave_v) / GRAVITY);
+  if (!car.air) {
+    float want = 1 + car.vert;
+    if (want < 1) want = LOAD_MIN + (1 - LOAD_MIN) * expf((want - 1) / (1 - LOAD_MIN));
+    want += downforce(fabsf(vf)) * (1 - DRS_DF * car.drs_open);  // the wings: pressed into the springs, so the body squats at speed
+    want = fminf(want, 2.5f);
+    spring(&car.heave, &car.heave_v, GRAVITY * (want - 1) / (HEAVE_W * HEAVE_W), HEAVE_W, SUSP_Z, h);
+    if (car.heave > BUMP) car.heave = BUMP, car.heave_v = fminf(car.heave_v, 0);  // on the bump stops (after a landing)
+    car.load = fmaxf(0.8f * LOAD_MIN, fminf(2.5f, 1 + (HEAVE_W * HEAVE_W * car.heave + 2 * SUSP_Z * HEAVE_W * car.heave_v) / GRAVITY));
+  }
   float grip_l = TUNE(T_GRIP) * powf(car.load / (1 + downforce(DF_REF)), LOAD_SENS);
   float foot = fminf(TUNE(T_BRAKE), grip_l);  // the tyres can't brake harder than they grip: light, they brake less
 
@@ -684,21 +880,24 @@ static void physics(int keys, float h) {
     if (vf > 0.5f) brake = foot;
     else if (vf > -REVERSE_SPEED) drive = -12;
   }
-  float drag = TUNE(T_COAST) * (0.3f + 0.7f * (vf / top) * (vf / top));
+  car.drs = drs_zone[car.near_idx] && !car.finished && (car.air || !(keys & (K_DOWN | K_HAND)));  // lifting off keeps it open: only the brakes shut it
+  car.drs_open = fmaxf(0, fminf(1, car.drs_open + (car.drs ? h : -h) / 0.15f));
+  float drag = TUNE(T_COAST) * (0.3f + 0.7f * (1 - DRS_DRAG * car.drs_open) * (vf / top) * (vf / top));
   if ((keys & K_HAND) && fabsf(vf) > 0.5f) brake += TUNE(T_HAND_BRAKE);  // locked rear wheels
+  if (car.air) brake = fminf(brake, grip_l);  // a wheel off the road brakes nothing
   car.pedal = brake > 0 ? -1 : drive != 0 ? 1 : 0;
   float ax_drag = -(vf > 0 ? 1 : -1) * (brake + (fabsf(vf) > 0.1f ? drag : 0)), ax = drive + ax_drag;
 
   // Weight moves to the rear under power and to the front under braking: the body pitches on its springs towards
   // the share the tyres' force asks for. (A slope adds none of its own: gravity acts at the centre of mass.)
-  float pitch_want = -TUNE(T_WT) * ax / grip_l;
+  float pitch_want = car.load > 0.05f ? -TUNE(T_WT) * ax / grip_l : 0;  // (on the ground the load is never that low)
   spring(&car.pitch, &car.pitch_v, pitch_want, PITCH_W, SUSP_Z, h);
-  float grip = grip_l * (car.on_kerb ? KERB_GRIP : 1), front = fmaxf(0.25f, fminf(0.75f, 0.5f + car.pitch));
+  float grip = grip_l * (car.on_kerb ? KERB_GRIP : 1), front = fmaxf(car.air ? 0 : 0.25f, fminf(car.air ? 1 : 0.75f, 0.5f + car.pitch + front_air));
   float ff_max = grip * front * TUNE(T_FRONT), fr_max = grip * (1 - front) * TUNE(T_REAR);
   // Cornering moves load onto the outside wheels (the body's lean says how hard it is cornering), which costs the axle that takes more of the shift gives up first
   // each axle some grip; the axle that takes more of the shift gives up first. tg[]: each tyre's share of its
   // axle's grip, so a light inside wheel breaks away first. The outside is the side the body leans to.
-  float shift = TUNE(T_LAT_WT) * fabsf(car.roll) / ROLL_GAIN * TUNE(T_GRIP) / GRAVITY, tg[4];
+  float shift = TUNE(T_LAT_WT) * fabsf(car.roll) * roll_stiff() / ROLL_GAIN * TUNE(T_GRIP) / GRAVITY, tg[4];
   for (int i = 0; i < 4; i++) {
     float d = fminf(0.45f, 2 * (i < 2 ? TUNE(T_LAT_FRONT) : 1 - TUNE(T_LAT_FRONT)) * shift);
     tg[i] = powf(0.5f + ((i & 1) == (car.roll > 0)) * 2 * d - d, LOAD_SENS) / (2 * powf(0.5f, LOAD_SENS));
@@ -772,6 +971,7 @@ static void physics(int keys, float h) {
   // Wheelspin: the rear tyres share their grip between cornering and drive. Drive past what's spare spins the
   // wheels: the tyres slide, so they grip less, and what grip they have goes mostly to pushing, not cornering.
   // The differential gives each rear wheel half the drive, so the lighter inside wheel spins up first.
+  if (car.air) drive = fmaxf(-fr_max, fminf(fr_max, drive));  // rear wheels off the road push nothing, even drifting
   float push = fabsf(drive) * use, fx = 0, fy = 0, spin[2], room = 1e9f;
   for (int i = 0; i < 2; i++) {
     float g = tg[2 + i], y = Fr * g / fmaxf(fr_max, 1e-3f), spare = sqrtf(fmaxf(0, g * g - y * y)), x = push / 2;
@@ -794,18 +994,18 @@ static void physics(int keys, float h) {
     car.spin *= 1 - car.drift_mix;
   }
   // the body leans out of the corner; and it follows the wheels over kerbs, lifted, rolled and pitched by them
-  float roll_want = ROLL_GAIN * (Ff * cd + Fr) / TUNE(T_GRIP);
+  float roll_want = ROLL_GAIN * (Ff * cd + Fr) / TUNE(T_GRIP) / roll_stiff();  // squatting (downforce) stiffens it
   spring(&car.roll, &car.roll_v, roll_want, ROLL_W, SUSP_Z, h);
   const float* k = car.kerb;
   spring(&car.ride, &car.ride_v, (k[0] + k[1] + k[2] + k[3]) / 4, KERB_FOLLOW, KERB_Z, h);
   spring(&car.kroll, &car.kroll_v, atanf((k[1] + k[3] - k[0] - k[2]) / (4 * WX)), KERB_FOLLOW, KERB_Z, h);
   spring(&car.kpitch, &car.kpitch_v, KERB_PITCH * atanf((k[0] + k[1] - k[2] - k[3]) / (2 * (WF - WR))), KERB_FOLLOW, KERB_Z, h);
   float peak = 1 / TUNE(T_STIFF);
-  car.sliding = fabsf(vf) > 5 && (car.drift || (keys & K_HAND) || car.spin > 0.1f || fabsf(a_r) > 1.3f * peak || fabsf(a_f) > 2.0f * peak);
+  car.sliding = fabsf(vf) > 5 && car.load > 0.05f && (car.drift || (keys & K_HAND) || car.spin > 0.1f || fabsf(a_r) > 1.3f * peak || fabsf(a_f) > 2.0f * peak);
   // which tyres are past their grip: they leave marks
   bool rear_out = car.drift || (keys & K_HAND) || fabsf(a_r) > 1.3f * peak;
   for (int i = 0; i < 4; i++)
-    car.slip[i] = fabsf(vf) > 5 && (lock[i] || (i < 2 ? fabsf(a_f) > 2.0f * peak : rear_out || spin[i - 2] * (1 - car.drift_mix) > 0.1f));
+    car.slip[i] = fabsf(vf) > 5 && car.load > 0.05f && (lock[i] || (i < 2 ? fabsf(a_f) > 2.0f * peak : rear_out || spin[i - 2] * (1 - car.drift_mix) > 0.1f));
 
   // Integrate in the car's (rotating) frame
   float nvf = vf + (fx + ax_drag - Ff * sd + w * vl) * h;
@@ -816,7 +1016,7 @@ static void physics(int keys, float h) {
     float keep = powf(1 - TUNE(T_SLIDE_LOSS), h);
     vf *= keep, vl *= keep;
   } else {  // gripping round a corner costs part of that, in proportion to how hard the tyres are pulling
-    float load = fminf(1, fabsf(Ff * cd + Fr) / grip);
+    float load = fminf(1, fabsf(Ff * cd + Fr) / fmaxf(grip, 1e-3f));
     float keep = powf(1 - TUNE(T_SLIDE_LOSS) * TUNE(T_TURN_LOSS) * load, h);
     vf *= keep, vl *= keep;
   }
@@ -842,13 +1042,12 @@ static void physics(int keys, float h) {
       hold += (1 - car.drift_mix) * lim_hold;
     }
   }
-  car.yaw_rate = w + ((AXLE * Ff * cd - AXLE * Fr) / TUNE(T_INERTIA) + hold + damp) * h;
+  car.yaw_rate = w + ((AXLE * Ff * cd - AXLE * Fr) / TUNE(T_INERTIA) + (hold + damp) * (car.air ? fminf(1, car.load) : 1)) * h;  // tyre assists: as much as the wheels are down
   if (fabsf(vf) < 0.3f && !(keys & (K_UP | K_DOWN))) vl *= 0.9f, car.yaw_rate *= 0.9f;  // settle when parked
   car.heading = wrap_angle(car.heading + car.yaw_rate * h);
   car.vx = sinf(car.heading) * vf + cosf(car.heading) * vl;
   car.vz = cosf(car.heading) * vf - sinf(car.heading) * vl;
-  car.vx -= GRAVITY * car.gx * h;  // downhill
-  car.vz -= GRAVITY * car.gz * h;
+  if (!car.air) car.vx -= GRAVITY * car.gx * h, car.vz -= GRAVITY * car.gz * h;  // downhill (in the air: air_body)
   car.x += car.vx * h;
   car.z += car.vz * h;
   car.speed = vf;
@@ -917,29 +1116,16 @@ static void step(int keys, float dt) {
       lim = hw[a] + (hw[b] - hw[a]) * t;
     }
   }
+  float gy;  // the road's height under the car
   {
-    // the road surface here: height, and its slope, curved between the points (a cubic through each end's
-    // height and slope) so the slope changes smoothly, not in a step at each point. How far along: measured on
-    // the car's own line (this stretch moved sideways along each end's normal), so on a bend each stretch hands
-    // over to the next at the same height, not with a small step every point. Of the stretches either side of the
-    // nearest point, the one the car is along on that line.
-    int a = 0, b = 0;
-    float t = 0, o = side;
-    for (int k = -1; k <= 0; k++) {
-      int ka = car.near_idx + k, kb = ka + 1;
-      if (ka < 0 || kb >= n_pts) continue;
-      float kx = px[kb] + nx[kb] * o - px[ka] - nx[ka] * o, kz = pz[kb] + nz[kb] * o - pz[ka] - nz[ka] * o, kl2 = fmaxf(kx * kx + kz * kz, 0.01f);
-      float kt = ((car.x - px[ka] - nx[ka] * o) * kx + (car.z - pz[ka] - nz[ka] * o) * kz) / kl2;
-      if (!b || kt >= 0) a = ka, b = kb, t = fmaxf(0, fminf(1, kt));
-    }
+    // the road surface here (road_at); the slope the car feels is the centre line's: on the inside of a tight
+    // climbing bend the road is steeper still, and feeling that would stall a car on the inside of Flow's corkscrew
+    int a;
+    float t, along;
+    gy = road_at(car.x, car.z, car.near_idx, side, &a, &t, &along);
+    int b = a + 1;
     float len = hypotf(px[b] - px[a], pz[b] - pz[a]);
-    float ma = road_slope(a) * len, mb = road_slope(b) * len, t2 = t * t, t3 = t2 * t;
-    car.y = ry[a] * (2 * t3 - 3 * t2 + 1) + ma * (t3 - 2 * t2 + t) + ry[b] * (3 * t2 - 2 * t3) + mb * (t3 - t2);
-    // the slope the car feels is the centre line's: on the inside of a tight climbing bend the road is steeper still,
-    // and feeling that would stall a car on the inside of Flow's corkscrew
-    float along = (ry[a] * (6 * t2 - 6 * t) + ma * (3 * t2 - 4 * t + 1) + ry[b] * (6 * t - 6 * t2) + mb * (3 * t2 - 2 * t)) / len;
-    car.gx = (px[b] - px[a]) / len * along;
-    car.gz = (pz[b] - pz[a]) / len * along;
+    float gx = (px[b] - px[a]) / len * along, gz = (pz[b] - pz[a]) / len * along;
     // and how it bends up or down: the change of slope at each end of the segment, per unit along
     float ca = 0, cb = 0;
     for (int e = 0; e < 2; e++) {
@@ -951,10 +1137,46 @@ static void step(int keys, float dt) {
     }
     float vs = (car.vx * (px[b] - px[a]) + car.vz * (pz[b] - pz[a])) / len;  // speed along the road
     car.vert = 1 / sqrtf(1 + along * along) - 1 + vs * vs * (ca + (cb - ca) * t) / GRAVITY;
+    float hs = sinf(car.heading), hc = cosf(car.heading), ahead = 0;  // the sharpest crest under the wheels, or just ahead of them
+    for (int i = car.near_idx - 1; i <= car.near_idx + 2; i++) {
+      if (i < 1 || i + 1 >= n_pts) continue;
+      float l0 = hypotf(px[i] - px[i - 1], pz[i] - pz[i - 1]), l1 = hypotf(px[i + 1] - px[i], pz[i + 1] - pz[i]);
+      ahead = fminf(ahead, ((ry[i + 1] - ry[i]) / l1 - (ry[i] - ry[i - 1]) / l0) / (0.5f * (l0 + l1)));
+    }
+    float need = fminf(1 + car.vert, 1 / sqrtf(1 + along * along) + vs * vs * ahead / GRAVITY);  // of its weight, the least
+    if (!car.air && need < AIR_LOAD) {
+      // the road asks little of the car's weight, so it may leave it: the rigid body takes over, moving as the
+      // car was (rising and turning with the road, the springs as they were); its wheels decide when it's off
+      // its attitude is the line between the road under its axles, turning as the slopes under them differ
+      float fx, fz, rx, rz, gf = axle_road(WF, 1, &fx, &fz), gr = axle_road(WR, 1, &rx, &rz), sl = (gf - gr) / (WF - WR);
+      float vf_ = fx * car.vx + fz * car.vz, vr_ = rx * car.vx + rz * car.vz;  // each axle's road rising, per second
+      car.air = true, car.wheel_v = fabsf(car.speed), car.air_pitch = atanf(sl), car.air_w = (vf_ - vr_) / (WF - WR) / (1 + sl * sl);
+      car.y = gr - WR * sl - car.heave, car.vy = vr_ - WR * (vf_ - vr_) / (WF - WR) - car.heave_v;
+    } else if (car.air && car.axle_f[0] > 0.25f * GRAVITY && car.axle_f[1] > 0.25f * GRAVITY && need > AIR_LOAD + 0.1f && car.droop < 0.05f) {
+      car.air = false, car.droop = 0;  // both axles firmly down where the road holds the car: back on the springs (air_body set them)
+    }
+    if (car.air) {
+      float tp = tanf(fmaxf(-1.3f, fminf(1.3f, car.air_pitch)));
+      car.gx = tp * hs, car.gz = tp * hc;
+    } else {
+      car.y = gy, car.gx = gx, car.gz = gz, car.contact = true;
+    }
+    // self-test: flight, wheel to wheel
+    air_frames += !car.contact;
+    if (!car.contact && was_contact) car.air_x = car.x, car.air_z = car.z;
+    if (car.contact && !was_contact) {
+      float d = hypotf(car.x - car.air_x, car.z - car.air_z);
+      n_jumps += d > 1, longest_jump = fmaxf(longest_jump, d);
+#if !PLATFORM_DEVICE
+      if (getenv("RACER_JUMPS")) printf("jump: %.1f long at %.1f, pt %d, landed at %.2f s\n", d, car.speed, car.near_idx, car.lap_time);
+#endif
+    }
+    was_contact = car.contact;
+    drs_frames += car.drs_open > 0.5f;
   }
   float edge = lim, sgn = side > 0 ? 1.0f : -1.0f;
   lim -= car_reach(wnx, wnz);
-  if (fabsf(side) > lim) wall_contact(wnx * sgn, wnz * sgn, fabsf(side) - lim);
+  if (fabsf(side) > lim && car.y - gy < WALL_H) wall_contact(wnx * sgn, wnz * sgn, fabsf(side) - lim);
   // raised kerbs: each wheel rises as far up the kerb's ramp as it sits (the ramp's foot KERB_W in from the
   // edge, its top 0.4 KERB_W in), rattling with speed; any wheel on one costs a little grip
   car.on_kerb = false;
@@ -965,7 +1187,7 @@ static void step(int keys, float dt) {
     float off = side + dx * wnx + dz * wnz, at = s_at + dx * wnz - dz * wnx;  // across the road (+ left), and along
     int ws = at > s_len ? (seg + 1 < n_pts ? seg + 1 : seg) : at < 0 && seg > 1 ? seg - 1 : seg;  // the wheel's own stretch
     float up = fminf(1, fmaxf(0, (fabsf(off) - (edge - KERB_W - kerb_x[ws])) / (0.6f * KERB_W)));
-    car.kerb[w] = kerb_t[ws] & (off > 0 ? 1 : 2) ? up * KERB_H : 0;
+    car.kerb[w] = !car.air && kerb_t[ws] & (off > 0 ? 1 : 2) ? up * KERB_H : 0;
     car.on_kerb |= car.kerb[w] > 0;
   }
   car.kerb_phase = car.on_kerb ? fmodf(car.kerb_phase + fabsf(car.speed) * dt / 6, 1) : 0;  // a bump per red and white pair
@@ -1076,9 +1298,97 @@ static int clip_screen(float* x, float* y, int n, int axis, float s, float lim) 
   return m;
 }
 
-static void emit(const v3* pts, int n, color c, int layer) {
+// Profiling build (make device-profile): where each frame's time goes, shown in the HUD. Millisecond ticks,
+// summed over a second of frames: a phase shorter than a tick still averages out right.
+#ifdef PROFILE
+enum { PR_PHYS, PR_SCENE, PR_SORT, PR_FILL, PR_PUSH, PR_HUD, PR_TRACK, PR_CAR, PR_N };
+static int prof_mode, prof_polys;  // held keys: 1 skips the polygons, 2 works them out but keeps none, 3 builds the
+                                   // scene twice and times the second (warm caches), 4 times a clock check
+static uint32_t prof_clock, prof_mem;        // ms for 100M dependent adds: 182 at 550 MHz
+// Saved each second to the calculator file apexp.bin, read back over USB: the last 64 seconds
+typedef struct { uint8_t mode, fps; uint16_t polys, v[PR_N]; } ProfSample;
+static struct { uint32_t magic, next, clock; } prof_head = {0x46525041u, 0, 0};  // "APRF"
+static ProfSample prof_log[64];
+static uint32_t prof_ms[PR_N], prof_shown[PR_N];
+static uint64_t prof_t;
+#define PROF_START() (prof_t = eadk_timing_millis())
+#define PROF(k) do { uint64_t t_ = eadk_timing_millis(); prof_ms[k] += (uint32_t)(t_ - prof_t); prof_t = t_; } while (0)
+#else
+#define PROF_START()
+#define PROF(k)
+#endif
+
+// The polygon whose m corners were just written at corners[n_corners]
+static void keep_poly(int m, float ymin, float ymax, float depth, color c, int layer) {
+  Poly* p = &polys[n_polys];
+  p->first = (uint16_t)n_corners;
+  n_corners += m;
+  p->ymin = (int16_t)floorf(ymin), p->ymax = (int16_t)ceilf(ymax);
+  p->n = (uint8_t)m;
+  p->sort = sort_key(layer, part_key != NO_KEY ? part_key : depth, depth);
+  p->layer = (uint8_t)layer;
+  p->dither = poly_dither;
+  p->c = mix(c, C_FOG, (depth - FOG_START) / (FAR_Z - FOG_START));
+  n_polys++;
+}
+
+static bool no_room(int layer) {
   int room = layer == 3 ? 0 : 160;  // the last 160 polygons, and their corners, are kept for the cars
-  if (n_polys >= MAX_POLYS - room || n_corners + MAX_V + 4 > MAX_CORNERS - room * MAX_V) { dropped++; return; }
+  if (n_polys < MAX_POLYS - room && n_corners + MAX_V + 4 <= MAX_CORNERS - room * MAX_V) return false;
+  dropped++;
+  return true;
+}
+static void emit_any(const v3* pts, int n, color c, int layer);
+// Most polygons: a quad wholly ahead and near the screen. Its corners come in registers and are worked out in
+// registers: on the calculator a read of RAM (the stack included) takes ~14 cycles. The same sums as emit_any's,
+// so the same corners; anything else goes on to it.
+static void emit4(v3 p0, v3 p1, v3 p2, v3 p3, color c, int layer) {
+#ifdef PROFILE
+  if (prof_mode == 1) return;
+#endif
+  if (no_room(layer)) return;
+  {
+    const v3 pts[4] = {p0, p1, p2, p3};
+    float x[4], y[4], z[4], depth = 0;
+    bool ahead = true;
+#pragma GCC unroll 4
+    for (int i = 0; i < 4; i++) {
+      v3 d = vsub(pts[i], cam_pos);
+      x[i] = vdot(d, cam_r), y[i] = vdot(d, cam_u), z[i] = vdot(d, cam_f);
+      depth += z[i];
+      ahead &= z[i] >= NEAR_Z;
+    }
+    if (ahead) {
+      float sx[4], sy[4], xmin = 1e9f, xmax = -1e9f, ymin = 1e9f, ymax = -1e9f;
+#pragma GCC unroll 4
+      for (int i = 0; i < 4; i++) {
+        float k = FOCAL / z[i];
+        sx[i] = W / 2 + x[i] * k, sy[i] = VIEW_CY - y[i] * k;
+        xmin = fminf(xmin, sx[i]), xmax = fmaxf(xmax, sx[i]), ymin = fminf(ymin, sy[i]), ymax = fmaxf(ymax, sy[i]);
+      }
+      if (ymax < HUD_PX || ymin > H || xmax < 0 || xmin > W) return;
+#ifdef PROFILE
+      if (prof_mode == 2) return;
+#endif
+      if (!(xmin < -GUARD || xmax > W + GUARD || ymin < -GUARD || ymax > H + GUARD)) {
+#pragma GCC unroll 4
+        for (int i = 0; i < 4; i++) corners[n_corners + i] = (Corner){(CORNER_INT)rintf(sx[i] * 16), (CORNER_INT)rintf(sy[i] * 16)};
+        keep_poly(4, ymin, ymax, depth / 4, c, layer);
+        return;
+      }
+    }
+  }
+  const v3 q[4] = {p0, p1, p2, p3};
+  emit_any(q, 4, c, layer);
+}
+static void emit(const v3* pts, int n, color c, int layer) {
+  if (n == 4) { emit4(pts[0], pts[1], pts[2], pts[3], c, layer); return; }
+#ifdef PROFILE
+  if (prof_mode == 1) return;
+#endif
+  if (!no_room(layer)) emit_any(pts, n, c, layer);
+}
+static void emit_any(const v3* pts, int n, color c, int layer) {
   v3 cs[MAX_V], out[MAX_V];
   float depth = 0;
   for (int i = 0; i < n; i++) {
@@ -1105,6 +1415,9 @@ static void emit(const v3* pts, int n, color c, int layer) {
     xmin = fminf(xmin, sx[i]), xmax = fmaxf(xmax, sx[i]), ymin = fminf(ymin, sy[i]), ymax = fmaxf(ymax, sy[i]);
   }
   if (ymax < HUD_PX || ymin > H || xmax < 0 || xmin > W) return;
+#ifdef PROFILE
+  if (prof_mode == 2) return;
+#endif
   if (xmin < -GUARD || xmax > W + GUARD || ymin < -GUARD || ymax > H + GUARD) {  // rare: right by the camera
     m = clip_screen(sx, sy, m, 0, -1, GUARD), m = clip_screen(sx, sy, m, 0, 1, W + GUARD);
     m = clip_screen(sx, sy, m, 1, -1, GUARD), m = clip_screen(sx, sy, m, 1, 1, H + GUARD);
@@ -1112,16 +1425,8 @@ static void emit(const v3* pts, int n, color c, int layer) {
     ymin = 1e9f, ymax = -1e9f;
     for (int i = 0; i < m; i++) ymin = fminf(ymin, sy[i]), ymax = fmaxf(ymax, sy[i]);
   }
-  Poly* p = &polys[n_polys];
-  p->first = (uint16_t)n_corners;
-  for (int i = 0; i < m; i++) corners[n_corners++] = (Corner){(CORNER_INT)lrintf(sx[i] * 16), (CORNER_INT)lrintf(sy[i] * 16)};
-  p->ymin = (int16_t)floorf(ymin), p->ymax = (int16_t)ceilf(ymax);
-  p->n = (uint8_t)m;
-  p->sort = sort_key(layer, part_key != NO_KEY ? part_key : depth, depth);
-  p->layer = (uint8_t)layer;
-  p->dither = poly_dither;
-  p->c = mix(c, C_FOG, (depth - FOG_START) / (FAR_Z - FOG_START));
-  n_polys++;
+  for (int i = 0; i < m; i++) corners[n_corners + i] = (Corner){(CORNER_INT)rintf(sx[i] * 16), (CORNER_INT)rintf(sy[i] * 16)};  // rintf: one instruction on the calculator, lrintf a call
+  keep_poly(m, ymin, ymax, depth, c, layer);
 }
 
 // Could something reaching `margin` from (x, z) be on screen: ahead, within the draw distance and between the
@@ -1148,6 +1453,19 @@ static void emit_face(v3* pts, int n, color c, int layer, v3 centre) {
   emit(pts, n, shade(c, 0.5f + 0.5f * fmaxf(0, vdot(vnorm(nrm), LIGHT))), layer);
 }
 
+// emit_face for a quad, its corners in registers (reads of RAM, the stack's included, are slow on the calculator)
+static inline __attribute__((always_inline)) void emit_face4(v3 a, v3 b, v3 c3, v3 d, color c, int layer, v3 centre) {
+  v3 nrm = vcross(vsub(b, a), vsub(c3, a));
+  v3 fc = {((a.x + b.x) + c3.x) + d.x, ((a.y + b.y) + c3.y) + d.y, ((a.z + b.z) + c3.z) + d.z};
+  fc = (v3){fc.x * 0.25f, fc.y * 0.25f, fc.z * 0.25f};
+  bool flip = vdot(nrm, vsub(fc, centre)) < 0;
+  if (flip) nrm = (v3){-nrm.x, -nrm.y, -nrm.z};
+  if (vdot(nrm, vsub(cam_pos, fc)) <= 0) return;  // facing away: culled before any more work
+  color sc = shade(c, 0.5f + 0.5f * fmaxf(0, vdot(vnorm(nrm), LIGHT)));
+  if (flip) emit4(d, c3, b, a, sc, layer);
+  else emit4(a, b, c3, d, sc, layer);
+}
+
 // Hexahedron from 8 corners indexed by bits (1 = +x, 2 = +y, 4 = +z); faces may be any convex quads.
 // faces: bit k draws face k (0 -z end, 1 +z end, 2 bottom, 3 top, 4 -x side, 5 +x side)
 #define ALL_FACES 0x3F
@@ -1158,8 +1476,7 @@ static void emit_hexa(const v3* v, color c, int layer, int faces) {
   for (int i = 0; i < 8; i++) { centre.x += v[i].x * 0.125f; centre.y += v[i].y * 0.125f; centre.z += v[i].z * 0.125f; }
   for (int k = 0; k < 6; k++) {
     if (!(faces >> k & 1)) continue;
-    v3 q[4] = {v[f[k][0]], v[f[k][1]], v[f[k][2]], v[f[k][3]]};
-    emit_face(q, 4, c, layer, centre);
+    emit_face4(v[f[k][0]], v[f[k][1]], v[f[k][2]], v[f[k][3]], c, layer, centre);
   }
 }
 
@@ -1194,10 +1511,17 @@ static v3 car_pt(float lx, float ly, float lz) {
     lx = x0 * pose_cr - y * pose_sr, y = x0 * pose_sr + y * pose_cr;  // roll, right side up
     ly = y + SUSP_PIVOT + pose_dy;
   }
+  float tx = car.gx, tz = car.gz;
+  if (car.air) {  // in the air the whole car, wheels and all, is turned to its own pitch (too steep to shear)
+    static float p_at = NAN, p_s, p_c;
+    if (car.air_pitch != p_at) p_at = car.air_pitch, p_s = sinf(p_at), p_c = cosf(p_at);
+    float z0 = lz;
+    lz = z0 * p_c - ly * p_s, ly = z0 * p_s + ly * p_c, tx = tz = 0;
+  }
   if (car.heading != h_at) h_at = car.heading, h_s = sinf(h_at), h_c = cosf(h_at);
   float s = h_s, co = h_c;
   float dx = lx * co + lz * s, dz = -lx * s + lz * co;
-  return (v3){car.x + dx, car.y + ly + car.gx * dx + car.gz * dz, car.z + dz};  // tilted with the road
+  return (v3){car.x + dx, car.y + ly + tx * dx + tz * dz, car.z + dz};  // on the road, tilted with it
 }
 
 // Box in car space with the top face's front edge lowered by `nose` and inset by `taper` (a wedge or a cabin)
@@ -1261,10 +1585,9 @@ static const Part CAR_PARTS[] = {
     {BLOCK, CARBON, 0, BY_ITSELF, {-1.35f, 1.35f, 0.07f, 0.12f, 2.55f, 3.1f}},                 // front wing
     {BLOCK, TRIM, 1, BY_ITSELF, {0.3f, 1.35f, 0.15f, 0.21f, 2.5f, 2.72f}},                     // its upper flaps
     {BLOCK, PAINT, 1, BY_ITSELF, {1.3f, 1.37f, 0.07f, 0.36f, 2.5f, 3.15f}},                    // its endplates
-    {ROD, CARBON, 0, BY_ITSELF, {0, 0.55f, -2.35f, 0, 1.08f, -2.55f, 0.08f}},                  // rear wing pillar
-    {BLOCK, CARBON, 0, BY_ITSELF, {-0.95f, 0.95f, 1.08f, 1.15f, -2.8f, -2.35f}},               // rear wing
-    {BLOCK, PAINT, 0, BY_ITSELF, {-0.95f, 0.95f, 1.19f, 1.26f, -2.68f, -2.45f}},               // its flap
-    {BLOCK, CARBON, 1, BY_ITSELF, {0.95f, 1.01f, 0.55f, 1.32f, -2.9f, -2.25f}},                // its endplates
+    {ROD, CARBON, 0, BY_ITSELF, {0, 0.55f, -2.35f, 0, 1.0f, -2.55f, 0.08f}},                   // rear wing pillar
+    {BLOCK, PAINT, 0, BY_ITSELF, {-0.95f, 0.95f, 1.19f, 1.26f, -2.68f, -2.45f}},               // rear wing (wing_element)
+    {BLOCK, CARBON, 1, BY_ITSELF, {0.95f, 1.01f, 0.55f, 1.44f, -2.98f, -2.25f}},               // its endplates
     {BLOCK, CARBON, 1, STEERS, {0.73f, 0.83f, 0.28f, 0.82f, 1.92f, 2.08f}},                     // front uprights
     {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.5f, 1.65f, 0.78f, 0.54f, 2.0f, 0.06f}},               // front upper V: all arms meet at the hub's centre
     {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.5f, 2.35f, 0.78f, 0.54f, 2.0f, 0.06f}},
@@ -1277,13 +1600,52 @@ static const Part CAR_PARTS[] = {
     {ARM, CARBON, 1, BY_ITSELF, {0.2f, 0.3f, -2.05f, 0.75f, 0.54f, -1.7f, 0.06f}},
 };
 
+// One element of the rear wing, from its leading edge (lz, ly) back along `chord` at angle a up from straight back,
+// curving up (cambered) over n pieces; its trailing edge goes to t. Sorted by itself, as the car's other loose parts.
+static void wing_element(float x0, float x1, float lz, float ly, float a, float chord, int n, color c, float* t) {
+  for (int k = 0; k < n; k++) {
+    float b = a + 0.12f * (k - (n - 1) * 0.5f), cb = cosf(b), sb = sinf(b);
+    float tz = lz - chord / n * cb, ty = ly + chord / n * sb;  // this piece's back edge
+    v3 q[8];
+    for (int i = 0; i < 8; i++) {
+      float z = i & 4 ? lz : tz, y = i & 4 ? ly : ty, th = i & 2 ? 0.035f : 0;  // thickness, along its upper normal
+      q[i] = car_pt(i & 1 ? x1 : x0, y + th * cb, z + th * sb);
+    }
+    part_key = cam_depth(car_pt(0, (ly + ty) / 2, (lz + tz) / 2));
+    emit_hexa(q, c, 3, ALL_FACES);
+    lz = tz, ly = ty;
+  }
+  t[0] = lz, t[1] = ly;
+}
+
+// "APEX" across the back of the top flap (its underside, as steep as it stands, faces the chase camera), from (lz, ly) at its leading edge to (tz, ty) at its trailing edge,
+// read from behind: a 3x5 dot font, the top row at the trailing edge
+static void wing_text(float lz, float ly, float tz, float ty) {
+  static const uint16_t font[4] = {0x2BED, 0x6BA4, 0x79A7, 0x5AAD};  // A P E X: 15 bits, row by row from the top
+  v3 c0 = car_pt(0, ly, lz);
+  if (sinf(car.heading) * (cam_pos.x - c0.x) + cosf(car.heading) * (cam_pos.z - c0.z) > 0) return;  // seen from in front
+  float nz = (ty - ly), ny = -(tz - lz), nl = sqrtf(nz * nz + ny * ny);  // just off the underside (the flap is steep)
+  nz = -nz / nl * 0.006f, ny = -ny / nl * 0.006f;
+  part_key = cam_depth(car_pt(0, ty, tz)) - 0.05f;  // in front of the flap's nearest piece (the sort keeps 1/64)  // in front of the flap's nearest piece (the sort keeps 1/64)
+  for (int ch = 0; ch < 4; ch++)
+    for (int r = 0; r < 5; r++)
+      for (int col = 0; col < 3; col++) {
+        if (!(font[ch] >> (14 - r * 3 - col) & 1)) continue;
+        float x = (7.5f - ch * 4 - col) * 0.06f, u0 = 0.95f - r * 0.18f, u1 = u0 - 0.18f;  // the flap's whole depth: a dot under a pixel is lost  // from behind, +x is on the left
+        float z0 = lz + (tz - lz) * u0 + nz, y0 = ly + (ty - ly) * u0 + ny, z1 = lz + (tz - lz) * u1 + nz, y1 = ly + (ty - ly) * u1 + ny;
+        v3 q[4] = {car_pt(-x, y0, z0), car_pt(-x - 0.06f, y0, z0), car_pt(-x - 0.06f, y1, z1), car_pt(-x, y1, z1)};
+        emit(q, 4, C_CABIN, 3);
+      }
+}
+
 static void emit_car(void) {
   float pitch = car.kpitch - car.pitch * PITCH_VIS, roll = car.roll + car.kroll;  // load moved forward dips the nose
   pose_sp = sinf(pitch), pose_cp = cosf(pitch), pose_sr = sinf(roll), pose_cr = cosf(roll);
-  // droop stops: the body rises (over a crest, or bouncing back) at most DROOP, easing into it; it still drops
-  // its full way on compression
+  // droop and bump stops: the body rises (over a crest, or bouncing back) at most DROOP and sinks at most SINK,
+  // easing into each
   float rise = -car.heave * HEAVE_VIS;
-  pose_dy = car.ride + (rise > 0 ? DROOP * tanhf(rise / DROOP) : rise);
+  float droop = DROOP * (1 + DROOP_AIR * car.droop);
+  pose_dy = car.ride + (rise > 0 ? droop * tanhf(rise / droop) : SINK * tanhf(rise / SINK));
   emit_wheel(-WX, WF, WR_F, WW_F, car.delta);
   emit_wheel(WX, WF, WR_F, WW_F, car.delta);
   emit_wheel(-WX, WR, WR_R, WW_R, 0);
@@ -1295,7 +1657,16 @@ static void emit_car(void) {
     for (int side = 1; side >= (p->mirror ? -1 : 1); side -= 2) {
       const float* v = p->v;
       float lift = car.kerb[(side > 0) + ((p->kind == BLOCK ? v[4] : v[5]) < 0 ? 2 : 0)];  // its wheel's
-      if (p->kind == BLOCK) {
+      if (p->kind == BLOCK && p->v[2] == 1.19f) {  // the rear wing: main plane, middle flap, and the top flap that turns
+        float t[2];
+        wing_element(v[0], v[1], -2.33f, 0.98f, 0.14f, 0.34f, 3, C_CABIN, t);  // main plane, curving up into...
+        wing_element(v[0], v[1], t[0] + 0.04f, t[1] + 0.03f, 0.45f, 0.22f, 2, C_CABIN, t);  // ...the middle flap, into...
+        float a = FLAP_SHUT + (FLAP_OPEN - FLAP_SHUT) * car.drs_open, r = FLAP_PIVOT * FLAP_CHORD;
+        float pz = t[0] + 0.04f - r * cosf(FLAP_SHUT), py = t[1] + 0.03f + r * sinf(FLAP_SHUT);  // the axle
+        float lz = pz + r * cosf(a), ly = py - r * sinf(a);  // the leading edge, turned about it
+        wing_element(v[0], v[1], lz, ly, a, FLAP_CHORD, 2, C_FLAP, t);  // ...the top flap
+        if (car.drs_open < 0.3f) wing_text(lz, ly, t[0], t[1]);
+      } else if (p->kind == BLOCK) {
         float x0 = side > 0 ? v[0] : -v[1], x1 = side > 0 ? v[1] : -v[0];
         part_key = p->key < 0 ? cam_depth(car_pt((x0 + x1) / 2, (v[2] + v[3]) / 2, (v[4] + v[5]) / 2))
                               : body - p->key * 0.001f;
@@ -1369,7 +1740,7 @@ static void emit_ghost(void) {
   if (ghost_n < 2 || i >= ghost_n - 1) return;
   f -= i;
   const Sample *a = &ghost[i], *b = &ghost[i + 1];
-  float gx = (a->x + (b->x - a->x) * f) / 8, gz = (a->z + (b->z - a->z) * f) / 8, gy = (a->y + (b->y - a->y) * f) / 256;
+  float gx = (a->x + (b->x - a->x) * f) / 8, gz = (a->z + (b->z - a->z) * f) / 8, gy = (a->y + (b->y - a->y) * f) / 100;
   float ha = a->h / 10000.0f, gh = ha + wrap_angle(b->h / 10000.0f - ha) * f;
   if (!visible_point(gx, gz, 4)) return;
   // tilt it with the road: the slope of the nearest stretch, found from the start (the ghost is cheap to place)
@@ -1380,6 +1751,7 @@ static void emit_ghost(void) {
   float sx = px[s1] - px[s0], sz = pz[s1] - pz[s0], l2 = sx * sx + sz * sz + 1e-6f, along = (ry[s1] - ry[s0]) / l2;
   Car saved = car;
   car.x = gx, car.z = gz, car.y = gy, car.heading = gh, car.gx = sx * along, car.gz = sz * along;
+  car.air = a->p != GROUNDED && b->p != GROUNDED, car.air_pitch = car.air ? (a->p + (b->p - a->p) * f) / 10000 : 0;
   poly_dither = true;
   part_key = cam_depth(car_pt(0, 0.5f, 0));
   emit_car_block(-0.5f, 0.5f, 0.24f, 0.76f, -2.45f, 3.05f, 0.3f, 0.1f, 0.4f, 0, C_GHOST, 3);            // body
@@ -1393,6 +1765,8 @@ static void emit_ghost(void) {
   car = saved;
 }
 
+typedef struct { float x, z, nx, nz, y, w; } Stretch;  // a track point: road_pt's inputs
+static inline __attribute__((always_inline)) v3 rp(const Stretch* p, float off, float up) { return (v3){p->x + p->nx * off, p->y + up, p->z + p->nz * off}; }
 static void build_scene(void) {
   n_polys = n_corners = 0;
   // end walls
@@ -1449,67 +1823,71 @@ static void build_scene(void) {
     if (j > n_pts - 1) j = n_pts - 1;
     float reach = fmaxf(hw[i], hw[j]) + WALL_T + 1;  // the road's edge and wall, from its centre line
     if (!visible_point(px[i], pz[i], reach) && !visible_point(px[j], pz[j], reach)) continue;
-    part_key = cam_depth((v3){(px[i] + px[j]) / 2, (ry[i] + ry[j]) / 2, (pz[i] + pz[j]) / 2});
-    v3 road[4] = {road_pt(i, hw[i], 0), road_pt(j, hw[j], 0), road_pt(j, -hw[j], 0), road_pt(i, -hw[i], 0)};
+    // this stretch's two ends, read from RAM once (slow on the calculator) and kept in registers
+    const Stretch A = {px[i], pz[i], nx[i], nz[i], ry[i], hw[i]}, B = {px[j], pz[j], nx[j], nz[j], ry[j], hw[j]};
+    part_key = cam_depth((v3){(A.x + B.x) / 2, (A.y + B.y) / 2, (A.z + B.z) / 2});
+    v3 road[4] = {rp(&A, A.w, 0), rp(&B, B.w, 0), rp(&B, -B.w, 0), rp(&A, -A.w, 0)};
     v3 up = vcross(vsub(road[1], road[0]), vsub(road[3], road[0]));
     // the camera is under this stretch (lower than it, and below its surface): its top can't be seen. Not just below
     // its surface: over a crest the steep road ahead is like that, but its top is still seen beyond the crest
-    bool under = cam_pos.y < fminf(ry[i], ry[j]) && vdot(up, vsub(cam_pos, road[0])) * up.y < 0;
-    if (!under) emit(road, 4, band ? C_ROAD_A : C_ROAD_B, 0);
+    bool under = cam_pos.y < fminf(A.y, B.y) && vdot(up, vsub(cam_pos, road[0])) * up.y < 0;
+    if (!under) emit4(road[0], road[1], road[2], road[3], jump_t[j] >= 5 || jump_t[j] == 2 ? (band ? C_LAND_A : C_LAND_B) : jump_t[j] == 4 ? (band ? C_DECK_A : C_DECK_B) : jump_t[j] ? (band ? C_KICK_A : C_KICK_B) : band ? C_ROAD_A : C_ROAD_B, 0);
     // edges: red and white kerbs where the road bends, a white line on the straights
-    float bend = fabsf(nx[i] * nz[j] - nz[i] * nx[j]) / (j - i);
+    float bend = fabsf(A.nx * B.nz - A.nz * B.nx) / (j - i);
     for (int sd = -1; sd <= 1; sd += 2) {
       if (under) break;
       bool painted = bend > 0.02f && !(kerb_t[j] & (sd > 0 ? 4 | 16 : 8 | 16));  // red and white paint, not by a raised kerb
       color ec = painted || kerb_t[j] & (sd > 0 ? 1 : 2) ? (band ? C_FINISH : C_LINE_W) : C_LINE_W;
       float ki = painted ? 1.2f : 0.35f;
       if (d < 120 && kerb_t[j] & (sd > 0 ? 1 : 2)) {  // raised (near only): a ramp up from the road, then a flat top
-        float ii = (hw[i] - KERB_W - kerb_x[i]) * sd, ij = (hw[j] - KERB_W - kerb_x[j]) * sd, ti = (hw[i] - KERB_W * 0.4f - kerb_x[i]) * sd, tj = (hw[j] - KERB_W * 0.4f - kerb_x[j]) * sd;
-        v3 ramp[4] = {road_pt(i, ii, 0), road_pt(j, ij, 0), road_pt(j, tj, KERB_H), road_pt(i, ti, KERB_H)};
-        v3 top[4] = {road_pt(i, ti, KERB_H), road_pt(j, tj, KERB_H), road_pt(j, hw[j] * sd, KERB_H), road_pt(i, hw[i] * sd, KERB_H)};
-        emit_face(ramp, 4, ec, 1, road_pt(i, (hw[i] + 1) * sd, -1));
-        emit(top, 4, ec, 1);
+        float ii = (A.w - KERB_W - kerb_x[i]) * sd, ij = (B.w - KERB_W - kerb_x[j]) * sd, ti = (A.w - KERB_W * 0.4f - kerb_x[i]) * sd, tj = (B.w - KERB_W * 0.4f - kerb_x[j]) * sd;
+        v3 ramp[4] = {rp(&A, ii, 0), rp(&B, ij, 0), rp(&B, tj, KERB_H), rp(&A, ti, KERB_H)};
+        v3 top[4] = {rp(&A, ti, KERB_H), rp(&B, tj, KERB_H), rp(&B, B.w * sd, KERB_H), rp(&A, A.w * sd, KERB_H)};
+        emit_face4(ramp[0], ramp[1], ramp[2], ramp[3], ec, 1, rp(&A, (A.w + 1) * sd, -1));
+        emit4(top[0], top[1], top[2], top[3], ec, 1);
         continue;
       }
       float kw = kerb_t[j] & (sd > 0 ? 1 : 2) ? KERB_W + kerb_x[j] : ki;  // far raised kerbs: flat, but as wide
-      float ai = (hw[i] - kw) * sd, aj = (hw[j] - kw) * sd;
-      v3 e[4] = {road_pt(i, hw[i] * sd, 0), road_pt(j, hw[j] * sd, 0), road_pt(j, aj, 0), road_pt(i, ai, 0)};
-      emit(e, 4, ec, 1);
+      float ai = (A.w - kw) * sd, aj = (B.w - kw) * sd;
+      v3 e[4] = {rp(&A, A.w * sd, 0), rp(&B, B.w * sd, 0), rp(&B, aj, 0), rp(&A, ai, 0)};
+      emit4(e[0], e[1], e[2], e[3], ec, 1);
     }
     // walls: a solid block each side, alternating panels
     color wc = band ? C_WALL_A : C_WALL_B;
     for (int sd = -1; sd <= 1; sd += 2) {
       v3 v[8];
       for (int k = 0; k < 8; k++) {
-        int pt = k & 4 ? j : i;
-        float off = hw[pt] * sd;  // the wall sits on the road edge's height
-        v[k] = road_pt(pt, off, k & 2 ? WALL_H : 0);
-        v[k].x += nx[pt] * sd * (k & 1 ? WALL_T : 0), v[k].z += nz[pt] * sd * (k & 1 ? WALL_T : 0);
+        const Stretch* P = k & 4 ? &B : &A;
+        float off = P->w * sd;  // the wall sits on the road edge's height
+        v[k] = rp(P, off, k & 2 ? WALL_H : 0);
+        v[k].x += P->nx * sd * (k & 1 ? WALL_T : 0), v[k].z += P->nz * sd * (k & 1 ? WALL_T : 0);
       }
       emit_hexa(v, wc, 2, 0x38);  // top and sides: its ends meet the next block, its bottom the road
       // raised road: a skirt from the wall's outside down to the ground (a thin deck over other road), seen only from outside
       if (v[1].y > 0.05f || v[5].y > 0.05f) {
         float bi = bridge[i] ? v[1].y - DECK : 0, bj = bridge[j] ? v[5].y - DECK : 0;
         v3 sk[4] = {v[1], v[5], {v[5].x, bj, v[5].z}, {v[1].x, bi, v[1].z}};
-        emit_face(sk, 4, bridge[i] || bridge[j] ? C_UNDER : C_WALL_B, 2, road_pt(i, 0, 0));
+        emit_face4(sk[0], sk[1], sk[2], sk[3], bridge[i] || bridge[j] ? C_UNDER : C_WALL_B, 2, rp(&A, 0, 0));
       }
     }
     if (under && (bridge[i] || bridge[j])) {  // a bridge from below: solid, drawn over its own walls
-      float wi = hw[i] + WALL_T, wj = hw[j] + WALL_T;
-      v3 deck[4] = {road_pt(i, wi, -DECK), road_pt(j, wj, -DECK), road_pt(j, -wj, -DECK), road_pt(i, -wi, -DECK)};
+      float wi = A.w + WALL_T, wj = B.w + WALL_T;
+      v3 deck[4] = {rp(&A, wi, -DECK), rp(&B, wj, -DECK), rp(&B, -wj, -DECK), rp(&A, -wi, -DECK)};
       part_key -= 0.05f;
-      emit(deck, 4, C_UNDER, 2);
+      emit4(deck[0], deck[1], deck[2], deck[3], C_UNDER, 2);
     }
   }
   part_key = NO_KEY;
+  PROF(PR_TRACK);
   emit_car();
   emit_ghost();
+  PROF(PR_CAR);
 }
 
 // Sort order[] by sort_key: radix sort, a byte at a time (four passes, so it ends back in order[])
+static uint32_t span[MAX_POLYS];  // the sort's scratch space, then each polygon's rows and number, in drawing order
 static void sort_polys(void) {
-  static uint16_t tmp[MAX_POLYS];
-  uint16_t *a = order, *b = tmp;
+  uint16_t *a = order, *b = (uint16_t*)span;
   for (int i = 0; i < n_polys; i++) order[i] = (uint16_t)i;
   for (int shift = 0; shift < 32; shift += 8) {
     int at[257] = {0};
@@ -1540,6 +1918,49 @@ static void fill_span(color* d, int len, color c) {
 static void fill_poly(const Poly* p, int y0, int y1) {
   int ya = p->ymin > y0 ? p->ymin : y0, yb = p->ymax < y1 - 1 ? p->ymax : y1 - 1;
   if (ya > yb) return;
+  // Nearly every polygon only goes down one side and up the other (one top, one bottom): each row then meets one
+  // edge going down and one going up, so each edge's x is just written, never read back to compare (reads of RAM
+  // are slow on the calculator). Left and right are the two in either order; the rows come out as below.
+  int n = p->n, turns = 0, first = 0, last = 0;
+  const Corner* q = &corners[p->first];
+  for (int i = 0; i < n; i++) {
+    int dy = q[i + 1 < n ? i + 1 : 0].y - q[i].y, sg = (dy > 0) - (dy < 0);
+    if (!sg) continue;
+    if (!first) first = sg;
+    else if (sg != last) turns++;
+    last = sg;
+  }
+  if (first && turns + (last != first) == 2) {
+    float xd[STRIP_H], xu[STRIP_H];
+    for (int y = ya; y <= yb; y++) xd[y - y0] = 1e9f;
+    float ax = q[n - 1].x * (1 / 16.0f), ay = q[n - 1].y * (1 / 16.0f);
+    for (int i = 0; i < n; i++) {  // edge from corner i-1 to i
+      float bx = q[i].x * (1 / 16.0f), by = q[i].y * (1 / 16.0f);
+      if (ay != by) {
+        float lo = fminf(ay, by), hi = fmaxf(ay, by), slope = (bx - ax) / (by - ay);
+        int ys = (int)ceilf(lo - 0.5f), ye = (int)ceilf(hi - 0.5f) - 1;
+        if (ys < ya) ys = ya;
+        if (ye > yb) ye = yb;
+        float* dst = by > ay ? xd : xu;
+        for (int y = ys; y <= ye; y++) dst[y - y0] = ax + (y + 0.5f - ay) * slope;
+      }
+      ax = bx, ay = by;
+    }
+    color c = p->c;
+    bool dither = p->dither;
+    for (int y = ya; y <= yb; y++) {
+      float d = xd[y - y0];
+      if (d == 1e9f) continue;
+      float u = xu[y - y0], l = fminf(d, u), r = fmaxf(d, u);
+      int a = (int)ceilf(l - 0.5f), b = (int)ceilf(r - 0.5f);
+      if (a < 0) a = 0;
+      if (b > W) b = W;
+      color* row = &strip[(y - y0) * W];
+      if (dither) for (int x = a + ((a + y) & 1); x < b; x += 2) row[x] = c;
+      else fill_span(row + a, b - a, c);
+    }
+    return;
+  }
   float cx[MAX_V + 4], cy[MAX_V + 4];
   for (int i = 0; i < p->n; i++) cx[i] = corners[p->first + i].x * (1 / 16.0f), cy[i] = corners[p->first + i].y * (1 / 16.0f);
   float xl[STRIP_H], xr[STRIP_H];
@@ -1569,13 +1990,24 @@ static void fill_poly(const Poly* p, int y0, int y1) {
   }
 }
 
+
 static void render(void) {
   // Drawn where the car is now, not at the last fixed physics step: frames don't fall on those steps, and
   // 2 steps one frame and 3 the next is a stutter of a third of the car's movement
   float a = car.phys_acc, x = car.x, z = car.z, y = car.y, hd = car.heading;
-  car.x += car.vx * a, car.z += car.vz * a, car.y += (car.gx * car.vx + car.gz * car.vz) * a, car.heading += car.yaw_rate * a;
+  car.x += car.vx * a, car.z += car.vz * a, car.y += (car.air ? car.vy : car.gx * car.vx + car.gz * car.vz) * a, car.heading += car.yaw_rate * a;
   setup_camera();
+#ifdef PROFILE
+  if (prof_mode == 3) {  // a first, untimed pass: the timed one below runs with warm caches
+    uint32_t keep[PR_N];
+    memcpy(keep, prof_ms, sizeof keep);
+    build_scene();
+    memcpy(prof_ms, keep, sizeof keep);
+    prof_t = eadk_timing_millis();
+  }
+#endif
   build_scene();
+  PROF(PR_SCENE);
   car.x = x, car.z = z, car.y = y, car.heading = hd;
   if (n_polys > max_polys) max_polys = n_polys;
   sort_polys();
@@ -1583,16 +2015,26 @@ static void render(void) {
     float d = (y - horizon_y) / VIEW_SCALE;
     sky_rows[y] = d < 0 ? mix(C_FOG, C_SKY_TOP, -d / 110.0f) : mix(C_FOG, C_GRASS, fminf(1, d / 2.0f));  // green ground right up to the horizon
   }
+  // Each strip checks every polygon's rows: one read each from here, not three (reads of RAM are slow on the calculator).
+  // Rows held in a byte each: on screen they're 0..240, and a polygon is only kept if it reaches below the HUD
+  for (int i = 0; i < n_polys; i++) {
+    const Poly* p = &polys[order[i]];
+    int lo = p->ymin < 0 ? 0 : p->ymin, hi = p->ymax > 255 ? 255 : p->ymax;
+    span[i] = (uint32_t)order[i] << 16 | (uint32_t)hi << 8 | (uint32_t)lo;
+  }
+  PROF(PR_SORT);
   for (int y0 = HUD_PX; y0 < H; y0 += STRIP_H) {
     int y1 = y0 + STRIP_H > H ? H : y0 + STRIP_H;
     for (int y = y0; y < y1; y++) {
       fill_span(&strip[(y - y0) * W], W, sky_rows[y]);
     }
     for (int i = 0; i < n_polys; i++) {
-      const Poly* p = &polys[order[i]];
-      if (p->ymax >= y0 && p->ymin < y1) fill_poly(p, y0, y1);
+      uint32_t sp = span[i];
+      if ((int)(sp >> 8 & 255) >= y0 && (int)(sp & 255) < y1) fill_poly(&polys[sp >> 16], y0, y1);
     }
+    PROF(PR_FILL);
     eadk_display_push_rect((eadk_rect_t){0, (uint16_t)y0, W, (uint16_t)(y1 - y0)}, strip);
+    PROF(PR_PUSH);
 #if !PLATFORM_DEVICE
     if (test_frame) memcpy(&test_frame[y0 * W], strip, sizeof(color) * W * (y1 - y0));
 #endif
@@ -1633,9 +2075,18 @@ static void draw_hud(void) {
     format_time(a, car.lap_time);
     sprintf(line, "FINISH %s ", a);
     hud_text(0, line, (eadk_point_t){4, 1}, true, C_HUD_TX);
-  } else {  // speed and downforce, each 0-100 of what top speed gives
+  }
+#ifdef PROFILE
+  else if (1) {  // in place of the meters, tenths of a ms a frame: Scene (its Track, its Car) Fill Display-push; N polygons
+    if (prof_mode == 4) sprintf(line, "CLOCK %dms (182 = 550MHz)  ", (int)prof_clock); else
+    if (prof_mode >= 5) sprintf(line, "MEM%d %dms                 ", prof_mode, (int)prof_mem); else
+    sprintf(line, "S%d T%d C%d F%d D%d N%d   ", (int)(prof_shown[1] + prof_shown[6] + prof_shown[7]), (int)prof_shown[6], (int)prof_shown[7], (int)prof_shown[3], (int)prof_shown[4], prof_polys);
+    hud_text(3, line, (eadk_point_t){4, 4}, false, C_HUD_TX);
+  }
+#endif
+  else {  // speed and downforce, each 0-100 of what top speed gives
     if (hud_shown[0][0]) eadk_display_push_rect_uniform((eadk_rect_t){0, 0, 186, HUD_H}, C_HUD_BG), hud_shown[0][0] = 0;
-    float v = fminf(1, fabsf(car.speed) / TUNE(T_TOP)), m[2] = {v, v * v};
+    float v = fminf(1, fabsf(car.speed) / TUNE(T_TOP)), m[2] = {v, v * v * (1 - DRS_DF * car.drs_open)};  // DRS sheds some
     for (int i = 0; i < 2; i++) {
       int x = 4 + i * 92, fill = (int)lrintf(m[i] * 100);
       sprintf(line, "%s%3d", i ? "DF " : "SPD", fill);
@@ -1659,7 +2110,7 @@ static void draw_hud(void) {
 // ---- Menu (OK): resume, pick a track, see the controls ----
 static void select_track(int t) {
   track = t;
-  if (t) sprintf(save_name, "apex%d%s.bin", t + 1, t == 2 ? "d" : "");  // Flow was redrawn: a fresh record
+  if (t) sprintf(save_name, "apex%d%s.bin", t + 1, t == 2 ? "d" : t == 3 ? "t" : "");  // Flow, Jumps redrawn: fresh records
   else strcpy(save_name, "apex.bin");
   build_track();
   ghost_n = 0;
@@ -1754,6 +2205,12 @@ static void init(void) {
   C_GRASS = rgb(92, 158, 70);
   C_ROAD_A = rgb(84, 88, 96);
   C_ROAD_B = rgb(92, 96, 104);
+  C_KICK_A = rgb(214, 118, 36);  // jump ramps: orange
+  C_KICK_B = rgb(228, 136, 54);
+  C_DECK_A = rgb(150, 112, 74);  // the tables: packed earth
+  C_DECK_B = rgb(162, 124, 86);
+  C_LAND_A = rgb(52, 120, 128);  // their landings: teal
+  C_LAND_B = rgb(62, 134, 142);
   C_UNDER = rgb(56, 59, 64);  // a bridge's underside and sides
   C_WALL_A = rgb(236, 238, 240);
   C_WALL_B = rgb(196, 202, 210);
@@ -1769,6 +2226,7 @@ static void init(void) {
   C_LIGHT_STOP = rgb(255, 30, 25);
   C_LIGHT_GO = rgb(40, 130, 255);
   C_LIGHT_OFF = rgb(12, 12, 14);
+  C_FLAP = rgb(200, 162, 72);  // the rear wing's flap, muted gold, so it shows against the carbon as it opens
   C_GHOST = rgb(150, 215, 255);
   C_AHEAD = rgb(70, 215, 100);
   C_GHOST_DARK = rgb(55, 85, 110);
@@ -1826,7 +2284,13 @@ static int autopilot(void) {
   static bool braking;  // hold the brake down to the corner speed, as a person would; flickering it reads as taps
   if (car.speed > limit + 2) braking = true;
   if (car.speed < limit - 2) braking = false;
+  if (getenv("RACER_VCAP")) limit = fminf(limit, (float)atof(getenv("RACER_VCAP")));  // a slower driver, for the jumps
   int keys = braking ? K_DOWN : car.speed < limit ? K_UP : 0;
+  if (car.air && !car.contact) {  // level the car to the road below the landing: throttle lifts the nose, the brake drops it
+    int l = car.near_idx + 8 < n_pts ? car.near_idx + 8 : n_pts - 1;
+    float want_p = atanf((ry[l] - ry[l - 1]) / fmaxf(sqrtf((px[l] - px[l - 1]) * (px[l] - px[l - 1]) + (pz[l] - pz[l - 1]) * (pz[l] - pz[l - 1])), 0.1f));
+    keys = car.air_pitch < want_p - 0.04f ? K_UP : car.air_pitch > want_p + 0.04f ? K_DOWN : 0;
+  }
   if (d > 0.04f) keys |= K_RIGHT;
   if (d < -0.04f) keys |= K_LEFT;
   return keys;
@@ -2097,7 +2561,16 @@ static int self_test(const char* dir) {
     printf("kerb lift: %s\n", ok ? "ok" : "FAILED (the inner wheels rise more than the outer ones)");
     return !ok;
   }
-  const int shots[] = {1, 150, 300, 520};
+  if (getenv("RACER_BENCH")) {  // profiling: the lap again and again, rendered, with no ghost and no output
+    for (int n = atoi(getenv("RACER_BENCH")); n > 0; n--) {
+      reset_race();
+      ghost_n = 0;
+      for (int f = 0; !car.finished && f < 30 * 120; f++) step(autopilot(), 1.0f / 30), render();
+    }
+    return 0;
+  }
+  int shots[] = {1, 150, 300, 520};
+  if (getenv("RACER_SHOTS")) sscanf(getenv("RACER_SHOTS"), "%d,%d,%d,%d", &shots[0], &shots[1], &shots[2], &shots[3]);
   int next = 0, frame = 0;
   while (!car.finished && frame < 30 * 120) {
     step(autopilot(), 1.0f / 30);
@@ -2118,15 +2591,18 @@ static int self_test(const char* dir) {
          frame, car.finished, car.gates, car.last_time, wall_hits, top_speed, slide_frames, drift_frames,
          max_polys, MAX_POLYS, n_pts);
   printf("load %.2f..%.2f\n", load_lo, load_hi);
+  { int z = 0; for (int i = 0; i < n_pts; i++) z += drs_zone[i]; printf("drs zone points=%d/%d drs_frames=%d\n", z, n_pts, drs_frames); }
+  printf("air_frames=%d jumps=%d longest=%.1f\n", air_frames, n_jumps, longest_jump);
   reset_race();  // second run, 0.3 s behind the ghost of the first
   car.running = true;
   for (int f = 1, done = 0; f <= 1500 && done < 3; f++) {
     step(f <= 9 ? 0 : autopilot(), 1.0f / 30);
     if (car.finished) done++;
-    if (f == 60 || f == 300 || done == 2) {  // done == 2: just over the line, the gap showing
+    int f0 = getenv("RACER_GSHOT") ? atoi(getenv("RACER_GSHOT")) : 60;  // the first frame's time, to catch it over a jump
+    if (f == f0 || f == 300 || done == 2) {  // done == 2: just over the line, the gap showing
       render();
       draw_hud();
-      snprintf(path, sizeof path, "%s/render_ghost%d.ppm", dir, f == 60 ? 0 : f == 300 ? 1 : 2);
+      snprintf(path, sizeof path, "%s/render_ghost%d.ppm", dir, f == f0 ? 0 : f == 300 ? 1 : 2);
       write_ppm(path, test_frame);
     }
   }
@@ -2190,6 +2666,19 @@ int main(int argc, char* argv[]) {
 #if !PLATFORM_DEVICE
   if (getenv("RACER_TRACK")) select_track(atoi(getenv("RACER_TRACK")) % N_TRACKS);  // start on that track
 #endif
+#ifdef PROFILE
+  {  // carry on the saved log: a restart (Home relaunches the app) mustn't write over the last run
+    char keep_name[sizeof save_name];
+    strcpy(keep_name, save_name), strcpy(save_name, "apexp.bin");
+    uint32_t clock = 0;
+    if (load_bytes(&prof_head, sizeof prof_head, prof_log, sizeof prof_log) != sizeof prof_head + sizeof prof_log || prof_head.magic != 0x46525041u)
+      memset(prof_log, 0, sizeof prof_log), prof_head.magic = 0x46525041u, prof_head.next = 0, prof_head.clock = 0;
+    clock = prof_head.clock;
+    prof_log[prof_head.next++ % 64] = (ProfSample){255, 0, 0, {0}};  // a new run starts here
+    prof_clock = clock;
+    strcpy(save_name, keep_name);
+  }
+#endif
   uint64_t last = eadk_timing_millis(), fps_since = last;
   int frames = 0;
   while (true) {
@@ -2211,11 +2700,57 @@ int main(int argc, char* argv[]) {
     uint64_t now = eadk_timing_millis();
     float dt = (now - last) / 1000.0f;
     last = now;
-    if (++frames, now - fps_since >= 1000) { fps = frames * 1000 / (int)(now - fps_since); frames = 0; fps_since = now; }
+    if (++frames, now - fps_since >= 1000) {
+#ifdef PROFILE
+      for (int k = 0; k < PR_N; k++) prof_shown[k] = prof_ms[k] * 10 / frames, prof_ms[k] = 0;  // tenths of a ms a frame
+      prof_polys = n_polys;
+#if PLATFORM_DEVICE
+      if (prof_mode == 4) {  // 10M passes of 10 dependent adds
+        uint64_t t0 = eadk_timing_millis();
+        uint32_t x = 0;
+        for (uint32_t n = 10000000; n; n--)
+          __asm__ volatile("adds %0,#1\n adds %0,#1\n adds %0,#1\n adds %0,#1\n adds %0,#1\n adds %0,#1\n adds %0,#1\n adds %0,#1\n adds %0,#1\n adds %0,#1" : "+l"(x));
+        prof_clock = prof_head.clock = (uint32_t)(eadk_timing_millis() - t0);
+      }
+#endif
+      if (prof_mode >= 5) {  // memory: 1.4 MB written to the strip (5) or the stack (7), 2.7 MB read from the polygons (6)
+        uint64_t t0 = eadk_timing_millis();
+        volatile uint32_t sum = 0, stack_buf[1024];
+        if (prof_mode == 5) for (uint32_t r = 0; r < 100; r++) for (int i = 0; i < W * STRIP_H / 2; i++) ((volatile uint32_t*)strip)[i] = r;
+        if (prof_mode == 6) for (uint32_t r = 0; r < 100; r++) for (unsigned i = 0; i < sizeof polys / 4; i++) sum += ((volatile uint32_t*)polys)[i];
+        if (prof_mode == 7) for (uint32_t r = 0; r < 344; r++) for (int i = 0; i < 1024; i++) stack_buf[i] = r;
+#if PLATFORM_DEVICE
+        if (prof_mode == 9) {  // 2.7 MB read from this app's code in flash, as data (literal pools, const tables)
+          const volatile uint32_t* code = (const volatile uint32_t*)((uintptr_t)&build_scene & ~(uintptr_t)3);
+          for (uint32_t r = 0; r < 688; r++) for (int i = 0; i < 1024; i++) sum += code[i];
+        }
+#endif
+        if (prof_mode == 8) for (uint32_t r = 0; r < 688; r++) for (int i = 0; i < 1024; i++) sum += stack_buf[i];  // 2.7 MB read from the stack
+        prof_mem = (uint32_t)(eadk_timing_millis() - t0);
+        prof_shown[PR_HUD] = prof_mem;  // logged in the HUD column
+        uintptr_t sp = (uintptr_t)stack_buf;
+        prof_shown[0] = sp >> 16, prof_shown[1] = sp & 0xFFFF;  // where the stack is, in the phys and scene columns
+      }
+      ProfSample* ps = &prof_log[prof_head.next++ % 64];
+      ps->mode = (uint8_t)prof_mode, ps->fps = (uint8_t)(frames * 1000 / (int)(now - fps_since)), ps->polys = (uint16_t)n_polys;
+      for (int k = 0; k < PR_N; k++) ps->v[k] = (uint16_t)prof_shown[k];
+      char keep_name[sizeof save_name];
+      strcpy(keep_name, save_name), strcpy(save_name, "apexp.bin");
+      save_bytes(&prof_head, sizeof prof_head, prof_log, sizeof prof_log);
+      strcpy(save_name, keep_name);
+#endif
+      fps = frames * 1000 / (int)(now - fps_since); frames = 0; fps_since = now;
+    }
     if (dt > 0.05f) dt = 0.05f;
+    PROF_START();
+#ifdef PROFILE
+    prof_mode = eadk_keyboard_key_down(kb, eadk_key_one) ? 1 : eadk_keyboard_key_down(kb, eadk_key_two) ? 2 : eadk_keyboard_key_down(kb, eadk_key_three) ? 3 : eadk_keyboard_key_down(kb, eadk_key_four) ? 4 : eadk_keyboard_key_down(kb, eadk_key_five) ? 5 : eadk_keyboard_key_down(kb, eadk_key_six) ? 6 : eadk_keyboard_key_down(kb, eadk_key_seven) ? 7 : eadk_keyboard_key_down(kb, eadk_key_eight) ? 8 : eadk_keyboard_key_down(kb, eadk_key_nine) ? 9 : 0;
+#endif
     step(keys, dt);
+    PROF(PR_PHYS);
     render();
     draw_hud();
+    PROF(PR_HUD);
     if (car.finished) {  // hold the result for 2 s (Back still quits), then go again
       draw_result();
       uint64_t until = eadk_timing_millis() + 2000;

@@ -34,10 +34,17 @@ output/device/apex.nwa: src/main.c output/device/icon.o
 
 device: output/device/apex.nwa
 
+# The same with a time breakdown in the HUD (tenths of a ms a frame: Physics Scene sOrt Fill Display-push Hud)
+output/device/apex_prof.nwa: src/main.c output/device/icon.o
+	arm-none-eabi-gcc $(DEV_CFLAGS) -DPROFILE $(DEV_LDFLAGS) src/main.c output/device/icon.o -lm -o $@
+device-profile: output/device/apex_prof.nwa
+install-profile: output/device/apex_prof.nwa
+	$(NWLINK) install-nwa $<
+
 install: output/device/apex.nwa
 	$(NWLINK) install-nwa $<
 
-.PHONY: device install
+.PHONY: device install device-profile install-profile
 
 # Mac version with the live tuning panel: `make mac` builds output/mac/Apex.app, `make mac-run` opens it.
 MAC_APP = output/mac/Apex.app
